@@ -1,0 +1,2628 @@
+<script>
+/**
+ * Afterword — Main Application Controller
+ *
+ * Strictly in-memory draft state (zero persistent browser storage).
+ */
+(function () {
+  'use strict';
+
+  var el = window.AfterwordUI.el;
+  var UI = window.AfterwordUI;
+  var Crypto = window.AfterwordCrypto;
+
+  var COMMON_TIMEZONES = [
+    'Asia/Ho_Chi_Minh',
+    'UTC',
+    'Asia/Bangkok',
+    'Asia/Singapore',
+    'Asia/Tokyo',
+    'Asia/Seoul',
+    'Europe/London',
+    'Europe/Paris',
+    'America/New_York',
+    'America/Los_Angeles',
+    'Australia/Sydney'
+  ];
+
+  var state = {
+    view: 'home',
+    loading: true,
+    busy: false,
+    ownerEmail: '',
+    settings: {
+      ownerEmail: '',
+      recipientEmail: '',
+      timezone: 'Asia/Ho_Chi_Minh',
+      language: 'en',
+      schedulerIntervalMinutes: 15
+    },
+    settingsDraft: {
+      recipientEmail: '',
+      timezone: 'Asia/Ho_Chi_Minh',
+      dirtyRecipient: false,
+      dirtyTimezone: false
+    },
+    letters: [],
+    health: null,
+    compose: {
+      mode: 'until_due', // 'until_due' | 'write' | 'offline'
+      title: '',
+      content: '',
+      mood: '',
+      tags: '',
+      createdAtUtc: new Date().toISOString(),
+      preset: '1y',
+      customWallTime: '',
+      dstChoiceIndex: null,
+      passphrase: '',
+      passphraseConfirm: '',
+      showPass: false,
+      offlineEnvelope: null,
+      offlineFilename: '',
+      pendingSeal: null
+    },
+    sealedResult: null,
+    vault: {
+      statusFilter: 'ALL',
+      yearFilter: 'ALL',
+      layout: 'cards' // 'cards' | 'timeline'
+    },
+    backupRestore: {
+      parsedBackup: null,
+      filename: '',
+      restoreConfig: false,
+      holdAllPendingForReview: true,
+      exportWarning: '',
+      restoreSummary: '',
+      keyBundleParsed: null,
+      keyBundleFilename: '',
+      keyBundleImportPass: '',
+      keyBundleExportPass: '',
+      keyBundleExportPassConfirm: '',
+      keyBundleExportStatus: null,
+      keyBundleSummary: ''
+    },
+    modal: null
+  };
+
+  var countdownTimerId = null;
+
+  function t() {
+    var lang = state.settings.language === 'vi' ? 'vi' : 'en';
+    return window.AfterwordLocales[lang] || window.AfterwordLocales.en;
+  }
+
+  function runGas(methodName) {
+    var args = Array.prototype.slice.call(arguments, 1);
+    return new Promise(function (resolve, reject) {
+      if (typeof google === 'undefined' || !google.script || !google.script.run) {
+        reject(new Error('GAS_RUNTIME_UNAVAILABLE'));
+        return;
+      }
+      var runner = google.script.run
+        .withSuccessHandler(resolve)
+        .withFailureHandler(function (err) {
+          reject(new Error((err && err.message) ? err.message : String(err || 'INTERNAL_ERROR')));
+        });
+      runner[methodName].apply(runner, args);
+    });
+  }
+
+  function addPresetToDate(nowDate, preset) {
+    var d = new Date(nowDate.getTime());
+    if (preset === '1m') d.setUTCMonth(d.getUTCMonth() + 1);
+    else if (preset === '3m') d.setUTCMonth(d.getUTCMonth() + 3);
+    else if (preset === '6m') d.setUTCMonth(d.getUTCMonth() + 6);
+    else if (preset === '1y') d.setUTCFullYear(d.getUTCFullYear() + 1);
+    else if (preset === '3y') d.setUTCFullYear(d.getUTCFullYear() + 3);
+    else if (preset === '5y') d.setUTCFullYear(d.getUTCFullYear() + 5);
+    else if (preset === '10y') d.setUTCFullYear(d.getUTCFullYear() + 10);
+    else if (preset === '20y') d.setUTCFullYear(d.getUTCFullYear() + 20);
+    return d.toISOString();
+  }
+
+  function getOfflineEnvelopeIdentity(env, filename) {
+    if (!env || typeof env !== 'object') return '';
+    var cr = env.crypto || {};
+    return [
+      String(filename || ''),
+      String(env.letter_id || ''),
+      String(env.created_at_utc || ''),
+      String(cr.iv_b64 || ''),
+      String(cr.salt_b64 || ''),
+      String(env.ciphertext_b64 || '')
+    ].join('|');
+  }
+
+  function getComposeDraftKey(c, ignoreTimezone) {
+    return JSON.stringify([
+      c.mode,
+      c.title.trim(),
+      c.content,
+      c.mood.trim(),
+      c.tags,
+      c.createdAtUtc,
+      c.preset,
+      c.preset === 'custom' ? c.customWallTime : '',
+      (!ignoreTimezone && c.preset === 'custom') ? c.dstChoiceIndex : null,
+      (!ignoreTimezone && c.preset === 'custom') ? state.settings.timezone : '',
+      c.passphrase,
+      getOfflineEnvelopeIdentity(c.offlineEnvelope, c.offlineFilename)
+    ]);
+  }
+
+  function syncSettingsDraftFromSaved(force) {
+    if (force || !state.settingsDraft.dirtyRecipient) {
+      state.settingsDraft.recipientEmail = state.settings.recipientEmail || '';
+      state.settingsDraft.dirtyRecipient = false;
+    }
+    if (force || !state.settingsDraft.dirtyTimezone) {
+      state.settingsDraft.timezone = state.settings.timezone || 'Asia/Ho_Chi_Minh';
+      state.settingsDraft.dirtyTimezone = false;
+    }
+  }
+
+  function getSelectedDeliveryDetails() {
+    var c = state.compose;
+    if (c.preset === 'custom') {
+      return UI.resolveTimezoneWallTime(c.customWallTime, state.settings.timezone);
+    }
+    return {
+      status: 'PRESET',
+      wallTime: '',
+      timezone: state.settings.timezone,
+      utcIso: addPresetToDate(new Date(), c.preset),
+      options: []
+    };
+  }
+
+  function getSelectedDeliveryUtc() {
+    var c = state.compose;
+    var details = getSelectedDeliveryDetails();
+    if (details.status === 'PRESET' || details.status === 'UNIQUE') {
+      return details.utcIso;
+    }
+    if (details.status === 'AMBIGUOUS') {
+      if (typeof c.dstChoiceIndex === 'number' && details.options[c.dstChoiceIndex]) {
+        return details.options[c.dstChoiceIndex].utcIso;
+      }
+      return '';
+    }
+    return '';
+  }
+
+  function resetComposeForm() {
+    state.compose.title = '';
+    state.compose.content = '';
+    state.compose.mood = '';
+    state.compose.tags = '';
+    state.compose.createdAtUtc = new Date().toISOString();
+    state.compose.preset = '1y';
+    state.compose.customWallTime = '';
+    state.compose.dstChoiceIndex = null;
+    state.compose.passphrase = '';
+    state.compose.passphraseConfirm = '';
+    state.compose.showPass = false;
+    state.compose.offlineEnvelope = null;
+    state.compose.offlineFilename = '';
+    state.compose.pendingSeal = null;
+  }
+
+  var refreshInFlight = false;
+  function refreshVaultAndHealth() {
+    if (refreshInFlight || state.loading || state.busy) return;
+    if (typeof google === 'undefined' || !google.script || !google.script.run) return;
+    refreshInFlight = true;
+    Promise.all([runGas('apiListLetters'), runGas('apiGetHealth')])
+      .then(function (pair) {
+        if (pair[0] && Array.isArray(pair[0].letters)) {
+          state.letters = pair[0].letters;
+        }
+        if (pair[1] && pair[1].health) {
+          state.health = pair[1].health;
+        }
+        render();
+      })
+      .catch(function () {})
+      .finally(function () {
+        refreshInFlight = false;
+      });
+  }
+
+  function setView(viewName) {
+    state.view = viewName;
+    if (viewName !== 'sealed') {
+      state.sealedResult = null;
+    }
+    render();
+    window.scrollTo({ top: 0, behavior: 'auto' });
+    if (viewName === 'vault' || viewName === 'settings') {
+      refreshVaultAndHealth();
+    }
+  }
+
+  function switchLanguage(lang) {
+    var nextLang = lang === 'vi' ? 'vi' : 'en';
+    state.settings.language = nextLang;
+    render();
+    if (state.settings.recipientEmail) {
+      runGas('apiUpdateLanguage', nextLang)
+        .then(function (res) {
+          if (res && res.settings) {
+            state.settings = res.settings;
+            syncSettingsDraftFromSaved(false);
+            render();
+          }
+        })
+        .catch(function () {
+          // Non-blocking UI toggle
+        });
+    }
+  }
+
+  function renderHeader() {
+    var tr = t();
+    var navItems = [
+      { id: 'home', label: tr.navHome },
+      { id: 'compose', label: tr.navCompose },
+      { id: 'vault', label: tr.navVault },
+      { id: 'settings', label: tr.navSettings }
+    ];
+
+    return el('header', { className: 'topbar' }, [
+      el('div', { className: 'topbar-inner' }, [
+        el('button', {
+          type: 'button',
+          className: 'brand-btn',
+          onClick: function () { setView('home'); }
+        }, [
+          el('span', { className: 'brand-wordmark', text: tr.brandName })
+        ]),
+        el('nav', { className: 'nav-links', 'aria-label': 'Primary Navigation' },
+          navItems.map(function (item) {
+            return el('button', {
+              type: 'button',
+              className: 'nav-btn',
+              'aria-current': state.view === item.id ? 'page' : null,
+              onClick: function () { setView(item.id); },
+              text: item.label
+            });
+          })
+        ),
+        el('div', { className: 'lang-switch', role: 'group', 'aria-label': 'Language' }, [
+          el('button', {
+            type: 'button',
+            className: 'lang-btn' + (state.settings.language === 'en' ? ' active' : ''),
+            onClick: function () { switchLanguage('en'); },
+            text: 'EN'
+          }),
+          el('button', {
+            type: 'button',
+            className: 'lang-btn' + (state.settings.language === 'vi' ? ' active' : ''),
+            onClick: function () { switchLanguage('vi'); },
+            text: 'VI'
+          })
+        ])
+      ])
+    ]);
+  }
+
+  function renderHome() {
+    var tr = t();
+    var letters = state.letters || [];
+    var nowMs = Date.now();
+    var waiting = 0;
+    var sent = 0;
+    var overdue = 0;
+    var nextIso = '';
+
+    for (var i = 0; i < letters.length; i++) {
+      var l = letters[i];
+      if (l.status === 'SEALED' || l.status === 'RETRY_PENDING') {
+        waiting++;
+        var ms = Date.parse(l.scheduled_at_utc || '');
+        if (!isNaN(ms)) {
+          if (ms <= nowMs) {
+            overdue++;
+          } else if (!nextIso || ms < Date.parse(nextIso)) {
+            nextIso = l.scheduled_at_utc;
+          }
+        }
+      } else if (l.status === 'SENT') {
+        sent++;
+      }
+    }
+
+    return el('section', { className: 'view-enter' }, [
+      el('div', { className: 'hero' }, [
+        el('h1', { className: 'hero-title', text: tr.brandName }),
+        el('p', { className: 'hero-tagline', text: '"' + tr.tagline + '"' }),
+        el('p', { className: 'hero-alt-tagline', text: tr.altTagline }),
+        el('p', { className: 'hero-intro', text: tr.homeIntro }),
+        el('div', { className: 'hero-actions' }, [
+          el('button', {
+            type: 'button',
+            className: 'btn btn-primary',
+            onClick: function () {
+              state.compose.createdAtUtc = new Date().toISOString();
+              setView('compose');
+            },
+            text: tr.homeWriteBtn
+          }),
+          el('button', {
+            type: 'button',
+            className: 'btn btn-ghost',
+            onClick: function () { setView('vault'); },
+            text: tr.homeVaultBtn
+          })
+        ]),
+        el('div', { className: 'stats-grid' }, [
+          el('div', { className: 'stat-tile' }, [
+            el('div', { className: 'stat-label', text: tr.homeStatSealed }),
+            el('div', { className: 'stat-value', text: String(waiting) })
+          ]),
+          el('div', { className: 'stat-tile' }, [
+            el('div', { className: 'stat-label', text: tr.homeStatSent }),
+            el('div', { className: 'stat-value', text: String(sent) })
+          ]),
+          el('div', { className: 'stat-tile' }, [
+            el('div', { className: 'stat-label', text: tr.homeStatOverdue }),
+            el('div', { className: 'stat-value', text: String(overdue) })
+          ]),
+          el('div', { className: 'stat-tile' }, [
+            el('div', { className: 'stat-label', text: tr.homeStatNext }),
+            el('div', {
+              className: 'stat-value',
+              style: 'font-size:1.05rem;line-height:1.4;margin-top:8px;',
+              text: nextIso ? UI.formatTimestamp(nextIso, state.settings.timezone, state.settings.language) : tr.homeStatNone
+            })
+          ])
+        ])
+      ])
+    ]);
+  }
+
+  function evaluatePassphraseStrength(pass, tr) {
+    if (!pass) return { pct: 0, color: 'transparent', label: '' };
+    var score = 0;
+    if (pass.length >= 8) score += 25;
+    if (pass.length >= 12) score += 25;
+    if (pass.length >= 16) score += 15;
+    if (/[A-Z]/.test(pass) && /[a-z]/.test(pass)) score += 15;
+    if (/\d/.test(pass)) score += 10;
+    if (/[^A-Za-z0-9]/.test(pass)) score += 10;
+    if (score < 45) return { pct: 32, color: '#E06C75', label: tr.strengthWeak };
+    if (score < 75) return { pct: 66, color: '#888888', label: tr.strengthFair };
+    return { pct: 100, color: '#F5F5F5', label: tr.strengthStrong };
+  }
+
+  var UNTIL_DUE_LIMIT_BYTES = 180000;
+  var UNTIL_DUE_WARN_BYTES = 140000;
+
+  function escapeHtmlClient(str) {
+    return String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function utf8BytesClient(str) {
+    var s = String(str || '');
+    if (typeof TextEncoder !== 'undefined') {
+      return new TextEncoder().encode(s).length;
+    }
+    return s.length * 3;
+  }
+
+  function estimateUntilDueEmailSize(compose, settings, scheduledIso) {
+    var title = String((compose && compose.title) || '').trim() || 'Untitled Letter';
+    var content = String((compose && compose.content) || '');
+    var mood = String((compose && compose.mood) || '').trim();
+    var tagsList = String((compose && compose.tags) || '')
+      .split(',')
+      .map(function (t) { return t.trim(); })
+      .filter(Boolean);
+    var tz = (settings && settings.timezone) || 'Asia/Ho_Chi_Minh';
+    var lang = (settings && settings.language) || 'en';
+    var createdDisp = UI.formatTimestamp((compose && compose.createdAtUtc) || new Date().toISOString(), tz, lang);
+    var schedDisp = scheduledIso ? UI.formatTimestamp(scheduledIso, tz, lang) : '2026-12-10 00:00';
+
+    var textLines = [
+      title,
+      '========================================',
+      'Written: ' + createdDisp,
+      'Scheduled: ' + schedDisp
+    ];
+    if (mood) textLines.push('Mood: ' + mood);
+    if (tagsList.length) textLines.push('Tags: ' + tagsList.join(', '));
+    textLines.push('', content, '', '------------------------------------------------------------', 'Afterword — "Some words are meant for another time."');
+    var plainBody = textLines.join('\n');
+
+    var escTitle = escapeHtmlClient(title);
+    var escContent = escapeHtmlClient(content);
+    var escMood = escapeHtmlClient(mood);
+    var escTags = escapeHtmlClient(tagsList.join(', '));
+    var htmlOverhead = 1850 +
+      utf8BytesClient(escTitle) +
+      utf8BytesClient(escMood) +
+      utf8BytesClient(escTags) +
+      utf8BytesClient(escContent);
+    var plainBytes = utf8BytesClient(plainBody);
+    var combinedBytes = plainBytes + htmlOverhead;
+
+    var deliveryFormat = 'HTML_AND_TEXT';
+    if (plainBytes > UNTIL_DUE_LIMIT_BYTES) {
+      deliveryFormat = 'OVER_LIMIT';
+    } else if (combinedBytes > UNTIL_DUE_LIMIT_BYTES) {
+      deliveryFormat = 'PLAIN_TEXT_ONLY';
+    }
+
+    return {
+      deliveryFormat: deliveryFormat,
+      plainBytes: plainBytes,
+      htmlBytes: htmlOverhead,
+      multipartBytes: combinedBytes,
+      limitBytes: UNTIL_DUE_LIMIT_BYTES,
+      warnBytes: UNTIL_DUE_WARN_BYTES
+    };
+  }
+
+  function formatKb(bytes) {
+    return (bytes / 1024).toFixed(1) + ' KB';
+  }
+
+  function updateUntilDueSizeDom(compose, settings, scheduledIso, tr) {
+    var meter = document.getElementById('until-due-size-meter');
+    var notice = document.getElementById('until-due-size-notice');
+    if (!meter && !notice) return;
+    var info = estimateUntilDueEmailSize(compose, settings, scheduledIso);
+    if (meter) {
+      var activeBytes = info.deliveryFormat === 'HTML_AND_TEXT' ? info.multipartBytes : info.plainBytes;
+      meter.textContent = tr.sizeMeterLabel + ': ' + formatKb(activeBytes) + ' / ' + formatKb(info.limitBytes);
+      meter.style.color = info.deliveryFormat === 'OVER_LIMIT' ? '#E06C75' : '#888888';
+    }
+    if (notice) {
+      if (info.deliveryFormat === 'OVER_LIMIT') {
+        notice.textContent = tr.errUntilDueOverLimit;
+        notice.style.display = 'block';
+      } else if (info.deliveryFormat === 'PLAIN_TEXT_ONLY') {
+        notice.textContent = tr.sizeInfoPlainText;
+        notice.style.display = 'block';
+      } else if (info.multipartBytes >= info.warnBytes) {
+        notice.textContent = tr.sizeWarnApproaching;
+        notice.style.display = 'block';
+      } else {
+        notice.textContent = '';
+        notice.style.display = 'none';
+      }
+    }
+  }
+
+  function renderCompose() {
+    var tr = t();
+    var c = state.compose;
+    var presets = [
+      { id: '1m', label: tr.preset1m },
+      { id: '3m', label: tr.preset3m },
+      { id: '6m', label: tr.preset6m },
+      { id: '1y', label: tr.preset1y },
+      { id: '3y', label: tr.preset3y },
+      { id: '5y', label: tr.preset5y },
+      { id: '10y', label: tr.preset10y },
+      { id: '20y', label: tr.preset20y },
+      { id: 'custom', label: tr.presetCustom }
+    ];
+
+    var deliveryDetails = getSelectedDeliveryDetails();
+    var previewIso = getSelectedDeliveryUtc();
+    var previewDisplay = previewIso
+      ? UI.formatTimestamp(previewIso, state.settings.timezone, state.settings.language) + ' (' + state.settings.timezone + ')'
+      : '—';
+    var strength = evaluatePassphraseStrength(c.passphrase, tr);
+
+    function openSealConfirmation() {
+      if (c.mode === 'until_due' || c.mode === 'write') {
+        if (!c.title.trim() || !c.content.trim()) {
+          UI.showToast(tr.errEmptyLetter, true);
+          return;
+        }
+      }
+      if (c.mode === 'write') {
+        if (c.passphrase.length < 8) {
+          UI.showToast(tr.errPassphraseShort, true);
+          return;
+        }
+        if (c.passphrase !== c.passphraseConfirm) {
+          UI.showToast(tr.errPassphraseMismatch, true);
+          return;
+        }
+      } else if (c.mode === 'offline') {
+        if (!c.offlineEnvelope) {
+          UI.showToast(tr.errInvalidEnvelope, true);
+          return;
+        }
+      }
+
+      var contentDraftKey = getComposeDraftKey(c, true);
+      var currentDraftKey = getComposeDraftKey(c, false);
+      var currentOfflineId = getOfflineEnvelopeIdentity(c.offlineEnvelope, c.offlineFilename);
+      var reusingSubmittedRetry = Boolean(
+        c.pendingSeal &&
+        c.pendingSeal.contentDraftKey === contentDraftKey &&
+        c.pendingSeal.submittedOnce
+      );
+      var reusingFrozenTimestamp = Boolean(
+        c.pendingSeal &&
+        c.pendingSeal.draftKey === currentDraftKey &&
+        c.pendingSeal.scheduledIso
+      );
+
+      var scheduledIso = '';
+      var confirmedRecipient = state.settings.recipientEmail;
+
+      if (reusingSubmittedRetry) {
+        scheduledIso = c.pendingSeal.scheduledIso;
+        confirmedRecipient = c.pendingSeal.confirmedRecipient || state.settings.recipientEmail;
+      } else {
+        if (c.preset === 'custom') {
+          var checkRes = getSelectedDeliveryDetails();
+          if (checkRes.status === 'NONEXISTENT') {
+            UI.showToast(tr.errDstNonexistent.replace('{tz}', state.settings.timezone), true);
+            return;
+          }
+          if (checkRes.status === 'AMBIGUOUS' && (typeof c.dstChoiceIndex !== 'number' || !checkRes.options[c.dstChoiceIndex])) {
+            UI.showToast(tr.errDstChooseOccurrence, true);
+            return;
+          }
+        }
+
+        scheduledIso = reusingFrozenTimestamp ? c.pendingSeal.scheduledIso : getSelectedDeliveryUtc();
+        var scheduledMs = Date.parse(scheduledIso || '');
+        if (isNaN(scheduledMs) || scheduledMs <= Date.now() + 60000) {
+          UI.showToast(tr.errDateFuture, true);
+          return;
+        }
+
+        c.pendingSeal = {
+          draftKey: currentDraftKey,
+          contentDraftKey: contentDraftKey,
+          offlineIdentity: currentOfflineId,
+          scheduledIso: scheduledIso,
+          confirmedRecipient: confirmedRecipient,
+          submittedOnce: false,
+          sealMode: (c.pendingSeal && reusingFrozenTimestamp) ? c.pendingSeal.sealMode : null,
+          envelope: (c.pendingSeal && reusingFrozenTimestamp) ? c.pendingSeal.envelope : null,
+          sealKeyB64: (c.pendingSeal && reusingFrozenTimestamp) ? c.pendingSeal.sealKeyB64 : ''
+        };
+      }
+
+      if (c.mode === 'until_due') {
+        var sizeInfoCheck = estimateUntilDueEmailSize(c, state.settings, scheduledIso);
+        if (sizeInfoCheck.deliveryFormat === 'OVER_LIMIT') {
+          UI.showToast(tr.errUntilDueOverLimit, true);
+          return;
+        }
+      }
+
+      var modalSizeInfo = c.mode === 'until_due'
+        ? estimateUntilDueEmailSize(c, state.settings, scheduledIso)
+        : null;
+
+      state.modal = {
+        type: 'seal_confirm',
+        scheduledIso: scheduledIso,
+        confirmedRecipient: confirmedRecipient,
+        deliveryFormat: modalSizeInfo ? modalSizeInfo.deliveryFormat : 'HTML_AND_TEXT',
+        recipientChangedNotice: false,
+        sealConflictError: false
+      };
+      render();
+    }
+
+    var bodyChildren = [
+      el('h1', { text: tr.composeTitle }),
+      el('p', { className: 'muted', text: tr.composeSubtitle }),
+      el('div', { className: 'tabs', role: 'tablist' }, [
+        el('button', {
+          type: 'button',
+          role: 'tab',
+          'aria-selected': String(c.mode === 'until_due'),
+          className: 'tab-btn' + (c.mode === 'until_due' ? ' active' : ''),
+          onClick: function () { c.mode = 'until_due'; render(); },
+          text: tr.composeTabUntilDue
+        }),
+        el('button', {
+          type: 'button',
+          role: 'tab',
+          'aria-selected': String(c.mode === 'write'),
+          className: 'tab-btn' + (c.mode === 'write' ? ' active' : ''),
+          onClick: function () { c.mode = 'write'; render(); },
+          text: tr.composeTabWrite
+        }),
+        el('button', {
+          type: 'button',
+          role: 'tab',
+          'aria-selected': String(c.mode === 'offline'),
+          className: 'tab-btn' + (c.mode === 'offline' ? ' active' : ''),
+          onClick: function () { c.mode = 'offline'; render(); },
+          text: tr.composeTabOffline
+        })
+      ])
+    ];
+
+    if (c.mode === 'until_due' || c.mode === 'write') {
+      if (c.mode === 'until_due') {
+        bodyChildren.push(el('div', { className: 'notice-box', text: tr.composeUntilDueNotice }));
+      }
+      bodyChildren.push(
+        el('div', { className: 'paper-sheet form-group' }, [
+          el('div', { className: 'small muted', style: 'margin-bottom:24px;' }, [
+            tr.labelCreatedDate + ': ' + UI.formatTimestamp(c.createdAtUtc, state.settings.timezone, state.settings.language)
+          ]),
+          el('div', { className: 'form-group' }, [
+            el('label', { className: 'form-label', for: 'letter-title', text: tr.labelLetterTitle }),
+            el('input', {
+              id: 'letter-title',
+              type: 'text',
+              className: 'paper-input paper-title-input',
+              placeholder: tr.placeholderLetterTitle,
+              value: c.title,
+              maxlength: '200',
+              onInput: function (e) {
+                c.title = e.target.value;
+                if (c.mode === 'until_due') {
+                  updateUntilDueSizeDom(c, state.settings, getSelectedDeliveryUtc(), tr);
+                }
+              }
+            })
+          ]),
+          el('div', { className: 'form-group' }, [
+            el('label', { className: 'form-label', for: 'letter-body', text: tr.labelLetterBody }),
+            el('textarea', {
+              id: 'letter-body',
+              className: 'paper-textarea',
+              placeholder: tr.placeholderLetterBody,
+              onInput: function (e) {
+                c.content = e.target.value;
+                var counter = document.getElementById('char-count');
+                if (counter) counter.textContent = String(c.content.length) + ' ' + tr.labelChars;
+                if (c.mode === 'until_due') {
+                  updateUntilDueSizeDom(c, state.settings, getSelectedDeliveryUtc(), tr);
+                }
+              }
+            }, c.content),
+            el('div', { style: 'display:flex;justify-content:space-between;align-items:center;gap:12px;margin-top:8px;flex-wrap:wrap;' }, [
+              c.mode === 'until_due'
+                ? (function () {
+                    var initInfo = estimateUntilDueEmailSize(c, state.settings, previewIso);
+                    var activeB = initInfo.deliveryFormat === 'HTML_AND_TEXT' ? initInfo.multipartBytes : initInfo.plainBytes;
+                    return el('div', {
+                      id: 'until-due-size-meter',
+                      className: 'small muted',
+                      style: initInfo.deliveryFormat === 'OVER_LIMIT' ? 'color:#E06C75;' : '',
+                      text: tr.sizeMeterLabel + ': ' + formatKb(activeB) + ' / ' + formatKb(initInfo.limitBytes)
+                    });
+                  })()
+                : el('span', {}),
+              el('div', {
+                id: 'char-count',
+                className: 'small muted',
+                style: 'text-align:right;',
+                text: String(c.content.length) + ' ' + tr.labelChars
+              })
+            ]),
+            c.mode === 'until_due'
+              ? (function () {
+                  var initNoticeInfo = estimateUntilDueEmailSize(c, state.settings, previewIso);
+                  var noticeTxt = '';
+                  if (initNoticeInfo.deliveryFormat === 'OVER_LIMIT') noticeTxt = tr.errUntilDueOverLimit;
+                  else if (initNoticeInfo.deliveryFormat === 'PLAIN_TEXT_ONLY') noticeTxt = tr.sizeInfoPlainText;
+                  else if (initNoticeInfo.multipartBytes >= initNoticeInfo.warnBytes) noticeTxt = tr.sizeWarnApproaching;
+                  return el('div', {
+                    id: 'until-due-size-notice',
+                    className: 'notice-box notice-warn small',
+                    style: 'margin-top:10px;' + (noticeTxt ? 'display:block;' : 'display:none;'),
+                    text: noticeTxt
+                  });
+                })()
+              : null
+          ]),
+          el('div', { className: 'row-2' }, [
+            el('div', { className: 'form-group', style: 'margin-bottom:0;' }, [
+              el('label', { className: 'form-label', for: 'letter-mood', text: tr.labelMood }),
+              el('input', {
+                id: 'letter-mood',
+                type: 'text',
+                className: 'paper-input',
+                placeholder: tr.placeholderMood,
+                value: c.mood,
+                maxlength: '80',
+                onInput: function (e) {
+                  c.mood = e.target.value;
+                  if (c.mode === 'until_due') {
+                    updateUntilDueSizeDom(c, state.settings, getSelectedDeliveryUtc(), tr);
+                  }
+                }
+              })
+            ]),
+            el('div', { className: 'form-group', style: 'margin-bottom:0;' }, [
+              el('label', { className: 'form-label', for: 'letter-tags', text: tr.labelTags }),
+              el('input', {
+                id: 'letter-tags',
+                type: 'text',
+                className: 'paper-input',
+                placeholder: tr.placeholderTags,
+                value: c.tags,
+                maxlength: '160',
+                onInput: function (e) {
+                  c.tags = e.target.value;
+                  if (c.mode === 'until_due') {
+                    updateUntilDueSizeDom(c, state.settings, getSelectedDeliveryUtc(), tr);
+                  }
+                }
+              })
+            ])
+          ])
+        ])
+      );
+    } else {
+      bodyChildren.push(
+        el('div', { className: 'card form-group' }, [
+          el('p', { className: 'muted', text: tr.composeOfflineHint }),
+          el('div', { className: 'form-group' }, [
+            el('label', { className: 'form-label', for: 'offline-json-input', text: tr.composeOfflineFileLabel }),
+            el('input', {
+              id: 'offline-json-input',
+              type: 'file',
+              accept: '.json,application/json',
+              className: 'input',
+              onChange: function (e) {
+                var file = e.target.files && e.target.files[0];
+                if (!file) return;
+                var reader = new FileReader();
+                reader.onload = function () {
+                  try {
+                    var parsed = JSON.parse(String(reader.result || ''));
+                    Crypto.validateEnvelope(parsed);
+                    var nextIdentity = getOfflineEnvelopeIdentity(parsed, file.name);
+                    if (c.pendingSeal && c.pendingSeal.offlineIdentity !== nextIdentity) {
+                      c.pendingSeal = null;
+                    }
+                    c.offlineEnvelope = parsed;
+                    c.offlineFilename = file.name;
+                    UI.showToast(tr.composeOfflineValidated);
+                    render();
+                  } catch (err) {
+                    c.offlineEnvelope = null;
+                    c.offlineFilename = '';
+                    c.pendingSeal = null;
+                    UI.showToast(tr.errInvalidEnvelope, true);
+                    render();
+                  }
+                };
+                reader.readAsText(file);
+              }
+            })
+          ]),
+          c.offlineEnvelope
+            ? el('div', { className: 'notice-box' }, [
+                el('div', { text: tr.composeOfflineValidated }),
+                el('div', { className: 'mono small', text: c.offlineFilename + ' (' + (c.offlineEnvelope.letter_id || 'new') + ')' })
+              ])
+            : null
+        ])
+      );
+    }
+
+    // Delivery Date Section
+    bodyChildren.push(
+      el('div', { className: 'card form-group' }, [
+        el('h2', { style: 'font-size:1.25rem;', text: tr.labelDeliveryHeading }),
+        el('div', { className: 'preset-grid' }, presets.map(function (p) {
+          return el('button', {
+            type: 'button',
+            className: 'preset-pill' + (c.preset === p.id ? ' active' : ''),
+              onClick: function () {
+              c.preset = p.id;
+              c.dstChoiceIndex = null;
+              if (p.id === 'custom' && !c.customWallTime) {
+                var tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000);
+                c.customWallTime = UI.toTimezoneLocalInputValue(tomorrow, state.settings.timezone);
+              }
+              render();
+            },
+            text: p.label
+          });
+        })),
+        c.preset === 'custom'
+          ? el('div', { className: 'form-group' }, [
+              el('label', { className: 'form-label', for: 'custom-datetime', text: tr.labelCustomDateTime + ' (' + state.settings.timezone + ')' }),
+              el('input', {
+                id: 'custom-datetime',
+                type: 'datetime-local',
+                className: 'input',
+                value: c.customWallTime,
+                onInput: function (e) {
+                  var prevDstStatus = deliveryDetails.status;
+                  c.customWallTime = e.target.value;
+                  c.dstChoiceIndex = null;
+                  var nextDetails = getSelectedDeliveryDetails();
+                  if (prevDstStatus !== nextDetails.status || nextDetails.status !== 'UNIQUE') {
+                    render();
+                    return;
+                  }
+                  var prevEl = document.getElementById('scheduled-preview-text');
+                  var utcEl = document.getElementById('scheduled-preview-utc');
+                  var iso = getSelectedDeliveryUtc();
+                  if (prevEl) {
+                    prevEl.textContent = iso
+                      ? UI.formatTimestamp(iso, state.settings.timezone, state.settings.language) + ' (' + state.settings.timezone + ')'
+                      : '—';
+                  }
+                  if (utcEl) {
+                    utcEl.textContent = iso ? (tr.labelUtcEquivalent + ': ' + iso) : '';
+                  }
+                }
+              }),
+              deliveryDetails.status === 'NONEXISTENT'
+                ? el('div', {
+                    id: 'dst-nonexistent-error',
+                    className: 'notice-box notice-warn small',
+                    style: 'margin-top:10px;',
+                    text: tr.errDstNonexistent.replace('{tz}', state.settings.timezone)
+                  })
+                : null,
+              deliveryDetails.status === 'AMBIGUOUS'
+                ? el('div', { id: 'dst-ambiguous-box', className: 'notice-box notice-warn', style: 'margin-top:10px;' }, [
+                    el('div', { className: 'small', style: 'margin-bottom:8px;', text: tr.dstAmbiguousPrompt.replace('{tz}', state.settings.timezone) }),
+                    el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;' }, deliveryDetails.options.map(function (opt, idx) {
+                      var occLabel = idx === 0 ? tr.dstOccurrenceFirst : tr.dstOccurrenceSecond;
+                      return el('button', {
+                        id: 'dst-choice-' + idx,
+                        type: 'button',
+                        className: 'btn btn-sm ' + (c.dstChoiceIndex === idx ? 'btn-gold' : 'btn-ghost'),
+                        onClick: function () {
+                          c.dstChoiceIndex = idx;
+                          render();
+                        },
+                        text: occLabel + ' (' + opt.offsetLabel + ' — ' + opt.utcIso + ')'
+                      });
+                    }))
+                  ])
+                : null
+            ])
+          : null,
+        el('div', { className: 'notice-box' }, [
+          el('div', { className: 'small muted', text: tr.labelScheduledPreview }),
+          el('div', { id: 'scheduled-preview-text', style: 'color:#F5F5F5;font-weight:500;', text: previewDisplay }),
+          el('div', { id: 'scheduled-preview-utc', className: 'small mono muted', style: 'margin-top:4px;', text: previewIso ? (tr.labelUtcEquivalent + ': ' + previewIso) : '' }),
+          el('div', { className: 'small muted', style: 'margin-top:6px;', text: tr.labelBestEffortNote })
+        ])
+      ])
+    );
+
+    // Passphrase Section (only in Write mode)
+    if (c.mode === 'write') {
+      bodyChildren.push(
+        el('div', { className: 'card form-group' }, [
+          el('div', { className: 'row-2' }, [
+            el('div', { className: 'form-group', style: 'margin-bottom:0;' }, [
+              el('label', { className: 'form-label', for: 'passphrase-input', text: tr.labelPassphrase }),
+              el('div', { className: 'passphrase-wrap' }, [
+                el('input', {
+                  id: 'passphrase-input',
+                  type: c.showPass ? 'text' : 'password',
+                  className: 'input',
+                  autocomplete: 'new-password',
+                  placeholder: tr.placeholderPassphrase,
+                  value: c.passphrase,
+                  onInput: function (e) {
+                    c.passphrase = e.target.value;
+                    var s = evaluatePassphraseStrength(c.passphrase, tr);
+                    var fill = document.getElementById('strength-fill');
+                    var lbl = document.getElementById('strength-label');
+                    if (fill) {
+                      fill.style.width = s.pct + '%';
+                      fill.style.background = s.color;
+                    }
+                    if (lbl) lbl.textContent = s.label;
+                  }
+                }),
+                el('button', {
+                  type: 'button',
+                  className: 'btn btn-ghost btn-sm',
+                  onClick: function () { c.showPass = !c.showPass; render(); },
+                  text: c.showPass ? tr.toggleHide : tr.toggleShow
+                })
+              ]),
+              el('div', { className: 'strength-bar' }, [
+                el('div', {
+                  id: 'strength-fill',
+                  className: 'strength-fill',
+                  style: 'width:' + strength.pct + '%;background:' + strength.color + ';'
+                })
+              ]),
+              el('div', { id: 'strength-label', className: 'small muted', style: 'margin-top:4px;', text: strength.label })
+            ]),
+            el('div', { className: 'form-group', style: 'margin-bottom:0;' }, [
+              el('label', { className: 'form-label', for: 'passphrase-confirm', text: tr.labelPassphraseConfirm }),
+              el('input', {
+                id: 'passphrase-confirm',
+                type: c.showPass ? 'text' : 'password',
+                className: 'input',
+                autocomplete: 'new-password',
+                placeholder: tr.placeholderPassphraseConfirm,
+                value: c.passphraseConfirm,
+                onInput: function (e) { c.passphraseConfirm = e.target.value; }
+              })
+            ])
+          ])
+        ])
+      );
+    }
+
+    bodyChildren.push(
+      el('div', { style: 'display:flex;justify-content:flex-start;margin-top:16px;' }, [
+        el('button', {
+          type: 'button',
+          className: 'btn btn-primary',
+          disabled: state.busy,
+          onClick: openSealConfirmation,
+          text: tr.btnReviewSeal
+        })
+      ])
+    );
+
+    return el('section', { className: 'view-enter' }, bodyChildren);
+  }
+
+  async function executeSealLetter(scheduledIso, confirmedRecipient) {
+    var tr = t();
+    state.busy = true;
+    render();
+    var targetRecipient = confirmedRecipient || state.settings.recipientEmail;
+    var c = state.compose;
+    var contentDraftKey = getComposeDraftKey(c, true);
+    var draftKey = getComposeDraftKey(c, false);
+    var offlineId = getOfflineEnvelopeIdentity(c.offlineEnvelope, c.offlineFilename);
+    try {
+      var envelope;
+      var sealMode = 'PASSPHRASE';
+      var sealKeyB64 = '';
+
+      var matchesPending = Boolean(
+        c.pendingSeal &&
+        (c.pendingSeal.submittedOnce
+          ? c.pendingSeal.contentDraftKey === contentDraftKey
+          : c.pendingSeal.draftKey === draftKey) &&
+        c.pendingSeal.scheduledIso === scheduledIso &&
+        c.pendingSeal.confirmedRecipient === targetRecipient &&
+        c.pendingSeal.envelope
+      );
+
+      if (matchesPending) {
+        sealMode = c.pendingSeal.sealMode;
+        envelope = c.pendingSeal.envelope;
+        sealKeyB64 = c.pendingSeal.sealKeyB64;
+      } else {
+        if (c.mode === 'until_due') {
+          sealMode = 'UNTIL_DUE';
+          var sealedUntilDue = await Crypto.encryptUntilDue({
+            title: c.title.trim(),
+            content: c.content,
+            mood: c.mood.trim(),
+            tags: c.tags,
+            createdAtUtc: c.createdAtUtc,
+            scheduledAtUtc: scheduledIso,
+            recipientEmail: targetRecipient
+          });
+          envelope = sealedUntilDue.envelope;
+          sealKeyB64 = sealedUntilDue.sealKeyB64;
+        } else if (c.mode === 'write') {
+          envelope = await Crypto.encryptLetter({
+            title: c.title.trim(),
+            content: c.content,
+            mood: c.mood.trim(),
+            tags: c.tags,
+            createdAtUtc: c.createdAtUtc,
+            scheduledAtUtc: scheduledIso,
+            passphrase: c.passphrase
+          });
+        } else {
+          envelope = JSON.parse(JSON.stringify(c.offlineEnvelope));
+          envelope.letter_id = envelope.letter_id || Crypto.generateLetterId();
+          envelope.scheduled_at_utc = scheduledIso;
+        }
+        c.pendingSeal = {
+          draftKey: draftKey,
+          contentDraftKey: contentDraftKey,
+          offlineIdentity: offlineId,
+          scheduledIso: scheduledIso,
+          confirmedRecipient: targetRecipient,
+          submittedOnce: true,
+          sealMode: sealMode,
+          envelope: envelope,
+          sealKeyB64: sealKeyB64
+        };
+      }
+      c.pendingSeal.submittedOnce = true;
+
+      var sealRequest = {
+        seal_mode: sealMode,
+        scheduled_at_utc: scheduledIso,
+        confirmed_recipient_email: targetRecipient,
+        encrypted_payload: envelope
+      };
+      if (sealMode === 'UNTIL_DUE') {
+        sealRequest.seal_key_b64 = sealKeyB64;
+      }
+
+      var response = await runGas('apiSealLetter', sealRequest);
+
+      // Confirm storage before clearing form and pending in-memory retry payload
+      c.pendingSeal = null;
+      envelope.letter_id = response.letter.id;
+      envelope.created_at_utc = response.letter.created_at_utc;
+      envelope.scheduled_at_utc = response.letter.scheduled_at_utc;
+
+      replaceLetterInState(response.letter);
+      state.sealedResult = {
+        letter: response.letter,
+        sealMode: sealMode,
+        envelopeJson: sealMode === 'UNTIL_DUE' ? '' : JSON.stringify(envelope, null, 2)
+      };
+      if (response.logWarning) {
+        UI.showToast(tr.msgSealedLogWarning, true);
+      }
+      resetComposeForm();
+      state.modal = null;
+      state.view = 'sealed';
+      runGas('apiGetHealth').then(function (h) {
+        if (h && h.health) { state.health = h.health; }
+      }).catch(function () {});
+    } catch (err) {
+      if (err && err.message === 'RECIPIENT_CHANGED') {
+        c.pendingSeal = null;
+        try {
+          var fresh = await runGas('apiGetSettings');
+          if (fresh && fresh.settings) {
+            state.settings = fresh.settings;
+          }
+        } catch (ignoredErr) {
+          // Keep existing settings if refresh fails
+        }
+        var freshSizeInfo = state.compose.mode === 'until_due'
+          ? estimateUntilDueEmailSize(state.compose, state.settings, scheduledIso)
+          : null;
+        state.modal = {
+          type: 'seal_confirm',
+          scheduledIso: scheduledIso,
+          confirmedRecipient: state.settings.recipientEmail,
+          deliveryFormat: freshSizeInfo ? freshSizeInfo.deliveryFormat : 'HTML_AND_TEXT',
+          recipientChangedNotice: true,
+          sealConflictError: false
+        };
+        UI.showToast(tr.errRecipientChangedReconfirm, true);
+      } else if (err && err.message === 'SEAL_CONFLICT') {
+        // Real conflict verified — freeze pendingRetry and require closing modal instead of creating a new ID
+        if (state.modal && state.modal.type === 'seal_confirm') {
+          state.modal.sealConflictError = true;
+        }
+        UI.showToast('SEAL_CONFLICT', true);
+      } else if (err && err.message === 'SEAL_VERIFY_RETRYABLE') {
+        // Drive transient read error — KEEP c.pendingSeal intact so Retry uses exact same ID/payload
+        UI.showToast(tr.errSealVerifyRetryable, true);
+      } else {
+        UI.showToast(err.message || 'INTERNAL_ERROR', true);
+      }
+    } finally {
+      state.busy = false;
+      render();
+    }
+  }
+
+  function renderSealedConfirmation() {
+    var tr = t();
+    var res = state.sealedResult;
+    if (!res) return renderHome();
+    var isUntilDue = res.sealMode === 'UNTIL_DUE';
+    var actions = [];
+    if (!isUntilDue && res.envelopeJson) {
+      actions.push(el('button', {
+        type: 'button',
+        className: 'btn btn-gold',
+        onClick: function () {
+          UI.downloadTextFile('afterword-letter-' + res.letter.id + '.json', res.envelopeJson);
+        },
+        text: tr.btnDownloadCopy
+      }));
+    }
+    actions.push(el('button', {
+      type: 'button',
+      className: 'btn btn-primary',
+      onClick: function () { setView('vault'); },
+      text: tr.btnGoVault
+    }));
+    actions.push(el('button', {
+      type: 'button',
+      className: 'btn btn-ghost',
+      onClick: function () { setView('compose'); },
+      text: tr.btnWriteAnother
+    }));
+
+    return el('section', { className: 'view-enter card envelope-stage' }, [
+      el('div', { className: 'envelope-visual', 'aria-hidden': 'true' }, [
+        el('div', { className: 'envelope-flap' }),
+        el('div', { className: 'wax-seal-dot' })
+      ]),
+      el('h1', { text: tr.sealedHeadline }),
+      el('p', { className: 'muted', style: 'max-width:560px;margin:0 0 28px;', text: isUntilDue ? tr.sealedSublineUntilDue : tr.sealedSubline }),
+      el('div', { className: 'notice-box', style: 'max-width:560px;margin:0 0 36px;' }, [
+        el('div', { text: tr.metaLetterId + ': ' + res.letter.id }),
+        el('div', { text: tr.metaMode + ': ' + (isUntilDue ? tr.mode_UNTIL_DUE : tr.mode_PASSPHRASE) }),
+        el('div', { text: tr.metaScheduled + ': ' + UI.formatTimestamp(res.letter.scheduled_at_utc, state.settings.timezone, state.settings.language) })
+      ]),
+      el('div', { className: 'hero-actions' }, actions)
+    ]);
+  }
+
+  function handleExportLetter(letterId) {
+    state.busy = true;
+    render();
+    runGas('apiExportLetterPayload', letterId)
+      .then(function (res) {
+        UI.downloadTextFile(res.filename, res.payloadJson);
+      })
+      .catch(function (err) {
+        UI.showToast(err.message, true);
+      })
+      .finally(function () {
+        state.busy = false;
+        render();
+      });
+  }
+
+  function findLetterInState(letterId) {
+    for (var i = 0; i < state.letters.length; i++) {
+      if (state.letters[i].id === letterId) return state.letters[i];
+    }
+    return null;
+  }
+
+  function handleCancelLetter(letterId, isCleanupOnly, expectedOpts) {
+    var tr = t();
+    state.busy = true;
+    render();
+    var callOpts = isCleanupOnly ? {} : (expectedOpts || {});
+    runGas('apiCancelLetter', letterId, callOpts)
+      .then(function (res) {
+        replaceLetterInState(res.letter);
+        state.modal = null;
+        if (res.logWarning) {
+          UI.showToast(tr.msgActionLogWarning, true);
+        } else {
+          UI.showToast(isCleanupOnly ? tr.msgCancelCleanupDone : tr.msgLetterCancelled);
+        }
+        runGas('apiGetHealth').then(function (h) {
+          if (h && h.health) { state.health = h.health; render(); }
+        }).catch(function () {});
+      })
+      .catch(function (err) {
+        if (err && (err.message === 'STALE_LETTER_STATE' || err.message === 'STALE_PART_STATE')) {
+          state.modal = null;
+          Promise.all([runGas('apiListLetters'), runGas('apiGetHealth')]).then(function (pair) {
+            if (pair[0] && pair[0].letters) { state.letters = pair[0].letters; }
+            if (pair[1] && pair[1].health) { state.health = pair[1].health; }
+            render();
+          }).catch(function () {});
+          UI.showToast(tr.errStalePartRefresh, true);
+          return;
+        }
+        UI.showToast(err.message, true);
+      })
+      .finally(function () {
+        state.busy = false;
+        render();
+      });
+  }
+
+  function handleRetryLetter(letterOrId) {
+    var tr = t();
+    var letterObj = typeof letterOrId === 'object' ? letterOrId : findLetterInState(letterOrId);
+    var letterId = letterObj ? letterObj.id : String(letterOrId);
+    var opts = letterObj
+      ? {
+          expected_state_token: letterObj.state_token || '',
+          expected_status: letterObj.status || '',
+          expected_updated_at_utc: letterObj.updated_at_utc || ''
+        }
+      : {};
+    state.busy = true;
+    render();
+    runGas('apiRetryLetter', letterId, opts)
+      .then(function (res) {
+        replaceLetterInState(res.letter);
+        if (res.logWarning) {
+          UI.showToast(tr.msgActionLogWarning, true);
+        } else {
+          UI.showToast(tr.msgLetterRetried);
+        }
+      })
+      .catch(function (err) {
+        if (err && (err.message === 'STALE_PART_STATE' || err.message === 'STALE_LETTER_STATE')) {
+          runGas('apiListLetters').then(function (lRes) {
+            if (lRes && lRes.letters) { state.letters = lRes.letters; }
+            render();
+          }).catch(function () {});
+          UI.showToast(tr.errStalePartRefresh, true);
+          return;
+        }
+        UI.showToast(err.message, true);
+      })
+      .finally(function () {
+        state.busy = false;
+        render();
+      });
+  }
+
+  function handleReadSentLetter(letterId) {
+    state.busy = true;
+    render();
+    runGas('apiReadSentLetter', letterId)
+      .then(function (res) {
+        if (res && res.letter) {
+          state.modal = { type: 'read_sent_letter', letter: res.letter };
+        }
+      })
+      .catch(function (err) {
+        UI.showToast(err.message || 'INTERNAL_ERROR', true);
+      })
+      .finally(function () {
+        state.busy = false;
+        render();
+      });
+  }
+
+  function handleResolveUncertain(letterOrId, resolution, extraOpts) {
+    var tr = t();
+    var letterObj = typeof letterOrId === 'object' ? letterOrId : findLetterInState(letterOrId);
+    var letterId = letterObj ? letterObj.id : String(letterOrId);
+    var mergedOpts = {};
+    if (letterObj) {
+      mergedOpts.expected_state_token = letterObj.state_token || '';
+      mergedOpts.expected_status = letterObj.status || '';
+      mergedOpts.expected_updated_at_utc = letterObj.updated_at_utc || '';
+    }
+    if (extraOpts) {
+      var eKeys = Object.keys(extraOpts);
+      for (var k = 0; k < eKeys.length; k++) {
+        mergedOpts[eKeys[k]] = extraOpts[eKeys[k]];
+      }
+    }
+
+    state.busy = true;
+    render();
+    runGas('apiResolveUncertainLetter', letterId, resolution, mergedOpts)
+      .then(function (res) {
+        replaceLetterInState(res.letter);
+        if (res.logWarning) {
+          UI.showToast(tr.msgActionLogWarning, true);
+        } else {
+          UI.showToast(tr.msgUncertainResolved);
+        }
+        runGas('apiGetHealth').then(function (h) {
+          if (h && h.health) { state.health = h.health; render(); }
+        }).catch(function () {});
+      })
+      .catch(function (err) {
+        if (err && err.message === 'RECIPIENT_CHANGED') {
+          runGas('apiGetSettings').then(function (sRes) {
+            if (sRes && sRes.settings) {
+              state.settings = sRes.settings;
+              syncSettingsDraftFromSaved(false);
+            }
+            render();
+          }).catch(function () {});
+          UI.showToast(tr.errRecipientChangedReconfirm, true);
+          return;
+        }
+        if (err && (err.message === 'STALE_PART_STATE' || err.message === 'STALE_LETTER_STATE')) {
+          runGas('apiListLetters').then(function (lRes) {
+            if (lRes && lRes.letters) { state.letters = lRes.letters; }
+            render();
+          }).catch(function () {});
+          UI.showToast(tr.errStalePartRefresh, true);
+          return;
+        }
+        UI.showToast(err.message, true);
+      })
+      .finally(function () {
+        state.busy = false;
+        render();
+      });
+  }
+
+  function replaceLetterInState(updated) {
+    if (!updated) return;
+    for (var i = 0; i < state.letters.length; i++) {
+      if (state.letters[i].id === updated.id) {
+        state.letters[i] = updated;
+        return;
+      }
+    }
+    state.letters.push(updated);
+  }
+
+  function renderLetterMetaItem(letter, isTimeline) {
+    var tr = t();
+    var tz = state.settings.timezone;
+    var lang = state.settings.language;
+    var nowMs = Date.now();
+    var statusLabel = tr['status_' + letter.status] || letter.status;
+
+    var countdownVal = '—';
+    if (letter.status === 'SEALED' || letter.status === 'RETRY_PENDING') {
+      countdownVal = UI.formatCountdown(letter.scheduled_at_utc, nowMs, tr);
+    } else if (letter.status === 'SENT') {
+      countdownVal = UI.formatTimestamp(letter.sent_at_utc, tz, lang);
+    }
+
+    var isUntilDue = letter.seal_mode === 'UNTIL_DUE';
+    var missingKey = Boolean(letter.missing_seal_key) || (isUntilDue && letter.has_seal_key === false && letter.status !== 'SENT' && letter.status !== 'CANCELLED');
+    var needsRecipientConfirm = Boolean(letter.needs_recipient_confirmation) || (isUntilDue && !letter.recipient_email && letter.status !== 'SENT' && letter.status !== 'CANCELLED');
+    var hasUncertainPart = letter.status === 'DELIVERY_UNCERTAIN' && letter.part_delivery_state === 'UNCERTAIN' && (letter.in_flight_part || 0) > 0;
+    var reviewRequired = Boolean(letter.review_required) && letter.status !== 'SENT' && letter.status !== 'CANCELLED';
+
+    var metaRows = [
+      el('div', { className: 'meta-key', text: tr.metaMode }),
+      el('div', { className: 'meta-val', text: isUntilDue ? tr.mode_UNTIL_DUE : tr.mode_PASSPHRASE }),
+      el('div', { className: 'meta-key', text: tr.metaCreated }),
+      el('div', { className: 'meta-val', text: UI.formatTimestamp(letter.created_at_utc, tz, lang) }),
+      el('div', { className: 'meta-key', text: tr.metaScheduled }),
+      el('div', { className: 'meta-val', text: UI.formatTimestamp(letter.scheduled_at_utc, tz, lang) }),
+      el('div', { className: 'meta-key', text: letter.status === 'SENT' ? tr.metaSentAt : tr.metaCountdown }),
+      el('div', {
+        className: 'meta-val',
+        'data-countdown-id': (letter.status === 'SEALED' || letter.status === 'RETRY_PENDING') ? letter.id : null,
+        text: countdownVal
+      })
+    ];
+
+    if (letter.recipient_email) {
+      metaRows.push(el('div', { className: 'meta-key', text: tr.metaRecipient }));
+      metaRows.push(el('div', { className: 'meta-val mono', text: letter.recipient_email }));
+    }
+    if ((letter.total_parts_count || 0) > 1) {
+      metaRows.push(el('div', { className: 'meta-key', text: tr.metaPartsProgress }));
+      metaRows.push(el('div', { className: 'meta-val mono', text: (letter.sent_parts_count || 0) + ' / ' + letter.total_parts_count }));
+    }
+    if (letter.attempt_count > 0) {
+      metaRows.push(el('div', { className: 'meta-key', text: tr.metaAttempts }));
+      metaRows.push(el('div', { className: 'meta-val', text: String(letter.attempt_count) }));
+    }
+    if (letter.last_error_code) {
+      metaRows.push(el('div', { className: 'meta-key', text: tr.metaLastError }));
+      metaRows.push(el('div', { className: 'meta-val mono', text: letter.last_error_code }));
+    }
+
+    var actions = [];
+    if (!isUntilDue) {
+      actions.push(el('button', {
+        type: 'button',
+        className: 'btn btn-ghost btn-sm',
+        disabled: state.busy,
+        onClick: function () { handleExportLetter(letter.id); },
+        text: tr.btnExportJson
+      }));
+    } else if (letter.status === 'SENT' && letter.can_read_in_vault) {
+      actions.push(el('button', {
+        type: 'button',
+        className: 'btn btn-gold btn-sm',
+        disabled: state.busy,
+        onClick: function () { handleReadSentLetter(letter.id); },
+        text: tr.btnReadAgain
+      }));
+    }
+
+    if (letter.status === 'SEALED' || letter.status === 'RETRY_PENDING' || letter.status === 'FAILED' || letter.status === 'DELIVERY_UNCERTAIN') {
+      actions.push(el('button', {
+        type: 'button',
+        className: 'btn btn-danger btn-sm',
+        disabled: state.busy,
+        onClick: function () {
+          state.modal = {
+            type: 'cancel_confirm',
+            letterId: letter.id,
+            cancelOpts: {
+              expected_state_token: letter.state_token || '',
+              expected_status: letter.status || '',
+              expected_updated_at_utc: letter.updated_at_utc || ''
+            }
+          };
+          render();
+        },
+        text: tr.btnCancelLetter
+      }));
+    }
+
+    if (letter.status === 'CANCELLED' && letter.cancel_cleanup_pending) {
+      actions.push(el('button', {
+        type: 'button',
+        className: 'btn btn-danger btn-sm',
+        disabled: state.busy,
+        onClick: function () { handleCancelLetter(letter.id, true); },
+        text: tr.btnCompleteCancelCleanup
+      }));
+    }
+
+    if ((letter.status === 'FAILED' || letter.status === 'RETRY_PENDING') && !missingKey) {
+      actions.push(el('button', {
+        type: 'button',
+        className: 'btn btn-gold btn-sm',
+        disabled: state.busy,
+        onClick: function () { handleRetryLetter(letter); },
+        text: tr.btnRetryLetter
+      }));
+    }
+
+    if (letter.status === 'DELIVERY_UNCERTAIN') {
+      var reasonKey = letter.review_reason || letter.last_error_code || '';
+      if (needsRecipientConfirm) {
+        actions.push(el('button', {
+          type: 'button',
+          className: 'btn btn-gold btn-sm',
+          disabled: state.busy,
+          onClick: function () {
+            handleResolveUncertain(letter, 'CONFIRM_LEGACY_RECIPIENT', {
+              confirmed_recipient_email: state.settings.recipientEmail
+            });
+          },
+          text: tr.btnConfirmLegacyRecipient.replace('{email}', state.settings.recipientEmail || '')
+        }));
+      } else if (hasUncertainPart && !(letter.restore_conflict && letter.restore_conflict.hold_only)) {
+        var uPartNo = letter.in_flight_part || ((letter.sent_parts_count || 0) + 1);
+        var uTotal = Math.max(letter.total_parts_count || 1, uPartNo);
+        var uAttemptId = letter.in_flight_attempt_id || '';
+        actions.push(el('button', {
+          type: 'button',
+          className: 'btn btn-ghost btn-sm',
+          disabled: state.busy,
+          onClick: function () {
+            handleResolveUncertain(letter, 'CONFIRM_PART_RECEIVED', {
+              expected_part: uPartNo,
+              expected_attempt_id: uAttemptId
+            });
+          },
+          text: tr.btnConfirmPartReceived.replace('{part}', String(uPartNo)).replace('{total}', String(uTotal))
+        }));
+        var blockResendByConflict = Boolean(
+          letter.restore_conflict &&
+          (letter.restore_conflict.observed_cancelled || letter.restore_conflict.observed_complete_sent)
+        );
+        if (!missingKey && !blockResendByConflict) {
+          actions.push(el('button', {
+            type: 'button',
+            className: 'btn btn-gold btn-sm',
+            disabled: state.busy,
+            onClick: function () {
+              handleResolveUncertain(letter, 'RESEND_UNCERTAIN_PART', {
+                expected_part: uPartNo,
+                expected_attempt_id: uAttemptId
+              });
+            },
+            text: tr.btnResendPart.replace('{part}', String(uPartNo)).replace('{total}', String(uTotal))
+          }));
+        }
+      } else if (reasonKey === 'RESTORE_STATUS_CONFLICT') {
+        var rc = letter.restore_conflict || null;
+        if (rc && rc.can_resume_remaining && !missingKey) {
+          actions.push(el('button', {
+            type: 'button',
+            className: 'btn btn-gold btn-sm',
+            disabled: state.busy,
+            onClick: function () { handleResolveUncertain(letter, 'RESOLVE_CONFLICT_RESUME'); },
+            text: tr.btnResumeConflictPart
+              .replace('{next}', String(rc.next_part_to_send || ((letter.sent_parts_count || 0) + 1)))
+              .replace('{total}', String(rc.total_parts || letter.total_parts_count || 1))
+          }));
+        } else if (!rc || (!rc.observed_cancelled && !rc.hold_only)) {
+          actions.push(el('button', {
+            type: 'button',
+            className: 'btn btn-ghost btn-sm',
+            disabled: state.busy,
+            onClick: function () { handleResolveUncertain(letter, 'MARK_SENT'); },
+            text: tr.btnMarkSent
+          }));
+        }
+      } else if (reasonKey === 'SCHEDULE_MISMATCH' || reasonKey === 'RECIPIENT_MISMATCH') {
+        actions.push(el('button', {
+          type: 'button',
+          className: 'btn btn-gold btn-sm',
+          disabled: state.busy,
+          onClick: function () { handleResolveUncertain(letter, 'SYNC_ENVELOPE_METADATA'); },
+          text: tr.btnSyncEnvelopeMeta
+        }));
+      } else {
+        actions.push(el('button', {
+          type: 'button',
+          className: 'btn btn-ghost btn-sm',
+          disabled: state.busy,
+          onClick: function () { handleResolveUncertain(letter, 'MARK_SENT'); },
+          text: tr.btnMarkSent
+        }));
+        if (!missingKey) {
+          actions.push(el('button', {
+            type: 'button',
+            className: 'btn btn-gold btn-sm',
+            disabled: state.busy,
+            onClick: function () { handleResolveUncertain(letter, 'RETRY_SEND'); },
+            text: tr.btnRetryUncertain
+          }));
+        }
+      }
+    }
+
+    var reviewText = '';
+    if (reviewRequired) {
+      var rCode = letter.review_reason || letter.last_error_code || 'RESTORED_REVIEW_REQUIRED';
+      reviewText = tr.reviewRequiredNotice + (tr['reviewReason_' + rCode] || rCode);
+      if (letter.restore_conflict && letter.restore_conflict.hold_only) {
+        reviewText += ' ' + tr.restoreHistoryIncomplete;
+      } else if (letter.restore_conflict && letter.restore_conflict.target_status && rCode === 'RESTORE_STATUS_CONFLICT') {
+        reviewText += ' ' + tr.conflictDiffDetail
+          .replace('{tStatus}', String(letter.restore_conflict.target_status || ''))
+          .replace('{tProg}', String(letter.restore_conflict.target_progress || '0/0'))
+          .replace('{bStatus}', String(letter.restore_conflict.backup_status || ''))
+          .replace('{bProg}', String(letter.restore_conflict.backup_progress || '0/0'));
+      }
+    } else if (letter.status === 'DELIVERY_UNCERTAIN' && !missingKey && !needsRecipientConfirm && !hasUncertainPart) {
+      reviewText = tr.uncertainNotice;
+    }
+
+    var partUncertainText = '';
+    if (hasUncertainPart) {
+      var pNo = letter.in_flight_part || ((letter.sent_parts_count || 0) + 1);
+      var pTot = Math.max(letter.total_parts_count || 1, pNo);
+      partUncertainText = tr.uncertainPartNotice
+        .replace('{part}', String(pNo))
+        .replace('{total}', String(pTot))
+        .replace('{done}', String(letter.sent_parts_count || 0));
+    }
+
+    return el('article', { className: isTimeline ? 'timeline-item' : 'letter-card' }, [
+      el('div', { className: 'letter-card-head' }, [
+        el('span', { className: 'mono small muted', text: letter.id }),
+        el('span', { className: 'status-badge badge-' + letter.status, text: statusLabel })
+      ]),
+      missingKey
+        ? el('div', { className: 'notice-box notice-warn small', text: tr.missingKeyNotice })
+        : null,
+      needsRecipientConfirm
+        ? el('div', {
+            className: 'notice-box notice-warn small',
+            text: tr.legacyRecipientPendingNotice.replace('{email}', state.settings.recipientEmail || '')
+          })
+        : null,
+      partUncertainText
+        ? el('div', { className: 'notice-box notice-warn small', text: partUncertainText })
+        : null,
+      reviewText
+        ? el('div', { className: 'notice-box notice-warn small', text: reviewText })
+        : null,
+      (isUntilDue && letter.status === 'SENT' && !letter.can_read_in_vault && letter.read_unavailable_reason)
+        ? el('div', {
+            className: 'notice-box small',
+            text: tr['readUnavailable_' + letter.read_unavailable_reason] || letter.read_unavailable_reason
+          })
+        : null,
+      el('div', { className: 'meta-list' }, metaRows),
+      el('div', { className: 'card-actions' }, actions)
+    ]);
+  }
+
+  function renderVault() {
+    var tr = t();
+    var allLetters = (state.letters || []).slice();
+    allLetters.sort(function (a, b) {
+      return Date.parse(a.scheduled_at_utc || '') - Date.parse(b.scheduled_at_utc || '');
+    });
+
+    var yearsSet = {};
+    for (var i = 0; i < allLetters.length; i++) {
+      var yr = (allLetters[i].scheduled_at_utc || '').slice(0, 4);
+      if (/^\d{4}$/.test(yr)) yearsSet[yr] = true;
+    }
+    var years = Object.keys(yearsSet).sort();
+
+    var filtered = allLetters.filter(function (l) {
+      if (state.vault.statusFilter !== 'ALL' && l.status !== state.vault.statusFilter) return false;
+      if (state.vault.yearFilter !== 'ALL' && (l.scheduled_at_utc || '').slice(0, 4) !== state.vault.yearFilter) return false;
+      return true;
+    });
+
+    var statuses = ['ALL', 'SEALED', 'SENDING', 'SENT', 'RETRY_PENDING', 'DELIVERY_UNCERTAIN', 'FAILED', 'CANCELLED'];
+    var uncertainCount = allLetters.filter(function (x) { return x.status === 'DELIVERY_UNCERTAIN'; }).length;
+
+    return el('section', { className: 'view-enter' }, [
+      el('h1', { text: tr.vaultTitle }),
+      el('p', { className: 'muted', text: tr.vaultSubtitle }),
+      uncertainCount > 0
+        ? el('div', { id: 'vault-uncertain-banner', className: 'notice-box notice-warn', text: tr.vaultUncertainBanner.replace('{n}', String(uncertainCount)) })
+        : null,
+      el('div', { className: 'toolbar' }, [
+        el('div', { className: 'filter-group' }, [
+          el('div', {}, [
+            el('label', { className: 'form-label', for: 'filter-status', text: tr.filterStatus }),
+            el('select', {
+              id: 'filter-status',
+              className: 'select',
+              onChange: function (e) { state.vault.statusFilter = e.target.value; render(); }
+            }, statuses.map(function (st) {
+              return el('option', {
+                value: st,
+                selected: state.vault.statusFilter === st,
+                text: st === 'ALL' ? tr.filterAllStatuses : (tr['status_' + st] || st)
+              });
+            }))
+          ]),
+          el('div', {}, [
+            el('label', { className: 'form-label', for: 'filter-year', text: tr.filterYear }),
+            el('select', {
+              id: 'filter-year',
+              className: 'select',
+              onChange: function (e) { state.vault.yearFilter = e.target.value; render(); }
+            }, [el('option', { value: 'ALL', selected: state.vault.yearFilter === 'ALL', text: tr.filterAllYears })].concat(
+              years.map(function (y) {
+                return el('option', { value: y, selected: state.vault.yearFilter === y, text: y });
+              })
+            ))
+          ])
+        ]),
+        el('div', { className: 'tabs', style: 'margin-bottom:0;' }, [
+          el('button', {
+            type: 'button',
+            className: 'tab-btn' + (state.vault.layout === 'cards' ? ' active' : ''),
+            onClick: function () { state.vault.layout = 'cards'; render(); },
+            text: tr.viewCards
+          }),
+          el('button', {
+            type: 'button',
+            className: 'tab-btn' + (state.vault.layout === 'timeline' ? ' active' : ''),
+            onClick: function () { state.vault.layout = 'timeline'; render(); },
+            text: tr.viewTimeline
+          })
+        ])
+      ]),
+      filtered.length === 0
+        ? el('div', { className: 'muted', style: 'padding:40px 0;', text: tr.vaultEmpty })
+        : el('div', { className: state.vault.layout === 'timeline' ? 'timeline' : 'vault-grid' },
+            filtered.map(function (item) {
+              return renderLetterMetaItem(item, state.vault.layout === 'timeline');
+            })
+          )
+    ]);
+  }
+
+  function renderSettings() {
+    var tr = t();
+    var s = state.settings;
+    var draft = state.settingsDraft;
+    var h = state.health;
+    var tzOptions = COMMON_TIMEZONES.slice();
+    if (draft.timezone && tzOptions.indexOf(draft.timezone) === -1) {
+      tzOptions.unshift(draft.timezone);
+    }
+
+    return el('section', { className: 'view-enter settings-stack' }, [
+      el('h1', { text: tr.settingsTitle }),
+
+      // Configuration Card (isolated draft inputs; language toggles separately)
+      el('div', { className: 'card' }, [
+        el('h2', { text: tr.settingsConfigHeading }),
+        el('div', { className: 'row-2' }, [
+          el('div', { className: 'form-group' }, [
+            el('label', { className: 'form-label', for: 'cfg-recipient', text: tr.labelRecipientEmail }),
+            el('input', {
+              id: 'cfg-recipient',
+              type: 'email',
+              className: 'input',
+              value: draft.recipientEmail,
+              onInput: function (e) {
+                draft.recipientEmail = e.target.value;
+                draft.dirtyRecipient = true;
+              }
+            })
+          ]),
+          el('div', { className: 'form-group' }, [
+            el('label', { className: 'form-label', for: 'cfg-timezone', text: tr.labelTimezone }),
+            el('select', {
+              id: 'cfg-timezone',
+              className: 'select',
+              onChange: function (e) {
+                draft.timezone = e.target.value;
+                draft.dirtyTimezone = true;
+              }
+            }, tzOptions.map(function (tz) {
+              return el('option', { value: tz, selected: draft.timezone === tz, text: tz });
+            }))
+          ])
+        ]),
+        el('div', { style: 'display:flex;gap:10px;flex-wrap:wrap;' }, [
+          el('button', {
+            id: 'btn-save-settings',
+            type: 'button',
+            className: 'btn btn-primary',
+            disabled: state.busy,
+            onClick: function () {
+              var patch = {};
+              if (draft.dirtyRecipient) patch.recipientEmail = draft.recipientEmail;
+              if (draft.dirtyTimezone) patch.timezone = draft.timezone;
+              state.busy = true;
+              render();
+              var prevTz = state.settings.timezone;
+              var req = Object.keys(patch).length > 0
+                ? runGas('apiUpdateSettings', patch)
+                : runGas('apiGetSettings');
+              req.then(function (res) {
+                state.settings = res.settings;
+                if (prevTz !== state.settings.timezone) {
+                  if (!state.compose.pendingSeal || !state.compose.pendingSeal.submittedOnce) {
+                    state.compose.pendingSeal = null;
+                    state.compose.dstChoiceIndex = null;
+                  }
+                }
+                syncSettingsDraftFromSaved(true);
+                UI.showToast(tr.msgSettingsSaved);
+              }).catch(function (err) {
+                if (Object.keys(patch).length > 0) {
+                  return runGas('apiGetSettings').then(function (fresh) {
+                    if (fresh && fresh.settings) {
+                      var s = fresh.settings;
+                      var allApplied = true;
+                      if (
+                        Object.prototype.hasOwnProperty.call(patch, 'recipientEmail') &&
+                        String(s.recipientEmail || '').trim().toLowerCase() !== String(patch.recipientEmail || '').trim().toLowerCase()
+                      ) {
+                        allApplied = false;
+                      }
+                      if (Object.prototype.hasOwnProperty.call(patch, 'timezone') && s.timezone !== patch.timezone) {
+                        allApplied = false;
+                      }
+                      state.settings = s;
+                      if (allApplied) {
+                        if (prevTz !== state.settings.timezone && (!state.compose.pendingSeal || !state.compose.pendingSeal.submittedOnce)) {
+                          state.compose.pendingSeal = null;
+                          state.compose.dstChoiceIndex = null;
+                        }
+                        syncSettingsDraftFromSaved(true);
+                        UI.showToast(tr.msgSettingsSaved);
+                        return;
+                      }
+                    }
+                    UI.showToast(err.message, true);
+                  }).catch(function () {
+                    UI.showToast(err.message, true);
+                  });
+                }
+                UI.showToast(err.message, true);
+              }).finally(function () {
+                state.busy = false;
+                render();
+              });
+            },
+            text: tr.btnSaveSettings
+          }),
+          el('button', {
+            type: 'button',
+            className: 'btn btn-ghost',
+            disabled: state.busy,
+            onClick: function () {
+              state.busy = true;
+              render();
+              runGas('apiSendTestEmail').then(function () {
+                UI.showToast(tr.msgTestEmailSent);
+              }).catch(function (err) {
+                UI.showToast(err.message, true);
+              }).finally(function () {
+                state.busy = false;
+                render();
+              });
+            },
+            text: tr.btnSendTestEmail
+          })
+        ])
+      ]),
+
+      // Scheduler & Diagnostics
+      el('div', { className: 'card' }, [
+        el('h2', { text: tr.schedulerHeading }),
+        el('p', { className: 'muted', text: tr.schedulerDesc }),
+        el('div', { style: 'display:flex;gap:10px;flex-wrap:wrap;margin-bottom:20px;' }, [
+          el('button', {
+            type: 'button',
+            className: 'btn btn-gold',
+            disabled: state.busy,
+            onClick: function () {
+              state.busy = true;
+              render();
+              runGas('apiInstallScheduler', 15).then(function () {
+                return runGas('apiGetHealth');
+              }).then(function (res) {
+                state.health = res.health;
+                UI.showToast(tr.msgSchedulerInstalled);
+              }).catch(function (err) {
+                UI.showToast(err.message, true);
+              }).finally(function () {
+                state.busy = false;
+                render();
+              });
+            },
+            text: tr.btnInstallScheduler
+          }),
+          el('button', {
+            type: 'button',
+            className: 'btn btn-ghost',
+            disabled: state.busy,
+            onClick: function () {
+              state.busy = true;
+              render();
+              runGas('apiRunSchedulerNow').then(function () {
+                return Promise.all([runGas('apiListLetters'), runGas('apiGetHealth')]);
+              }).then(function (pair) {
+                state.letters = pair[0].letters || [];
+                state.health = pair[1].health;
+                UI.showToast(tr.msgSchedulerRan);
+              }).catch(function (err) {
+                UI.showToast(err.message, true);
+              }).finally(function () {
+                state.busy = false;
+                render();
+              });
+            },
+            text: tr.btnRunSchedulerNow
+          }),
+          el('button', {
+            type: 'button',
+            className: 'btn btn-ghost',
+            disabled: state.busy,
+            onClick: function () {
+              state.busy = true;
+              render();
+              runGas('apiGetHealth').then(function (res) {
+                state.health = res.health;
+              }).catch(function (err) {
+                UI.showToast(err.message, true);
+              }).finally(function () {
+                state.busy = false;
+                render();
+              });
+            },
+            text: tr.btnRefreshHealth
+          })
+        ]),
+        el('h3', { style: 'font-size:1.1rem;', text: tr.healthHeading }),
+        h ? el('div', { className: 'diag-grid' }, [
+          diagTile(
+            tr.diagScheduler,
+            (tr['schedState_' + (h.scheduler.state || (h.scheduler.installed ? 'HEALTHY' : 'NOT_INSTALLED'))] || h.scheduler.state) +
+              (h.scheduler.installed ? (' (' + h.scheduler.intervalMinutes + 'm)') : '')
+          ),
+          diagTile(
+            tr.diagDeliveryAttention,
+            (h.delivery && h.delivery.attentionNeeded) ? tr.attention : tr.deliveryClean
+          ),
+          diagTile(tr.diagLastTriggerSuccess, h.scheduler.lastTriggerSuccessUtc ? UI.formatTimestamp(h.scheduler.lastTriggerSuccessUtc, s.timezone, s.language) : tr.never),
+          diagTile(tr.diagLastRun, h.scheduler.lastRunUtc ? UI.formatTimestamp(h.scheduler.lastRunUtc, s.timezone, s.language) : tr.never),
+          diagTile(tr.diagPending, String(h.counts.pending)),
+          diagTile(tr.diagOverdue, String(h.counts.overdue)),
+          diagTile(tr.diagUncertain, String(h.counts.deliveryUncertain || 0)),
+          diagTile(tr.diagFailed, String(h.counts.failed)),
+          diagTile(tr.diagMissingKeys, String(h.counts.missingPendingKeys !== undefined ? h.counts.missingPendingKeys : (h.counts.missingKeys || 0))),
+          diagTile(tr.diagMissingSentKeys, String(h.counts.missingSentKeys || 0)),
+          diagTile(tr.diagQuota, String(h.emailQuota.remainingDailyQuota)),
+          diagTile(tr.diagStorage, h.storage.ok ? tr.healthy : (h.storage.errorCode || tr.attention)),
+          diagTile(tr.diagDatabase, h.database.ok ? tr.healthy : (h.database.errorCode || tr.attention))
+        ]) : null,
+        (h && h.delivery && (h.delivery.uncertainCount > 0 || h.delivery.failedCount > 0))
+          ? el('div', { id: 'health-delivery-attention', className: 'notice-box notice-warn', style: 'margin-top:14px;' }, [
+              el('span', { text: tr.vaultUncertainBanner.replace('{n}', String((h.delivery.uncertainCount || 0) + (h.delivery.failedCount || 0))) + ' ' }),
+              el('button', {
+                type: 'button',
+                className: 'btn btn-ghost btn-sm',
+                onClick: function () { setView('vault'); },
+                text: tr.btnGoVault
+              })
+            ])
+          : null,
+        el('div', { className: 'notice-box small', text: tr.healthCaveat })
+      ]),
+
+      // Backup & Restore
+      el('div', { className: 'card' }, [
+        el('h2', { text: tr.backupHeading }),
+        el('p', { className: 'muted', text: tr.backupDesc }),
+        el('div', { className: 'form-group' }, [
+          el('button', {
+            type: 'button',
+            className: 'btn btn-gold',
+            disabled: state.busy,
+            onClick: function () {
+              state.busy = true;
+              state.backupRestore.exportWarning = '';
+              render();
+              runGas('apiExportBackup').then(function (res) {
+                var dateStamp = new Date().toISOString().slice(0, 10);
+                UI.downloadTextFile('afterword-backup-' + dateStamp + '.json', JSON.stringify(res.backup, null, 2));
+                var missing = (res.backup && res.backup.warnings) ? res.backup.warnings.length : 0;
+                if (missing > 0) {
+                  state.backupRestore.exportWarning = tr.backupIncompleteWarn.replace('{n}', String(missing));
+                  UI.showToast(tr.msgBackupExportedWarn, true);
+                } else {
+                  UI.showToast(tr.msgBackupExported);
+                }
+              }).catch(function (err) {
+                UI.showToast(err.message, true);
+              }).finally(function () {
+                state.busy = false;
+                render();
+              });
+            },
+            text: tr.btnExportBackup
+          })
+        ]),
+        state.backupRestore.exportWarning
+          ? el('div', { className: 'notice-box notice-warn', text: state.backupRestore.exportWarning })
+          : null,
+        el('div', { className: 'form-group' }, [
+          el('label', { className: 'form-label', for: 'backup-import-file', text: tr.labelRestoreFile }),
+          el('input', {
+            id: 'backup-import-file',
+            type: 'file',
+            accept: '.json,application/json',
+            className: 'input',
+            onChange: function (e) {
+              var file = e.target.files && e.target.files[0];
+              if (!file) return;
+              var reader = new FileReader();
+              reader.onload = function () {
+                try {
+                  var parsed = JSON.parse(String(reader.result || ''));
+                  if (parsed.format !== 'afterword-backup' || !Array.isArray(parsed.letters)) {
+                    throw new Error('INVALID_BACKUP');
+                  }
+                  state.backupRestore.parsedBackup = parsed;
+                  state.backupRestore.filename = file.name;
+                  state.backupRestore.restoreSummary = '';
+                  render();
+                } catch (err) {
+                  state.backupRestore.parsedBackup = null;
+                  state.backupRestore.filename = '';
+                  UI.showToast('INVALID_BACKUP', true);
+                  render();
+                }
+              };
+              reader.readAsText(file);
+            }
+          })
+        ]),
+        state.backupRestore.parsedBackup
+          ? (function () {
+              var list = state.backupRestore.parsedBackup.letters || [];
+              var missingCnt = list.filter(function (x) {
+                return !x || !x.encrypted_payload || typeof x.encrypted_payload !== 'object' ||
+                  x.encrypted_payload.format !== 'afterword-encrypted-letter' || !x.encrypted_payload.ciphertext_b64;
+              }).length;
+              return el('div', {
+                className: missingCnt > 0 ? 'notice-box notice-warn' : 'notice-box',
+                text: tr.backupPreviewInfo
+                  .replace('{total}', String(list.length))
+                  .replace('{valid}', String(list.length - missingCnt))
+                  .replace('{missing}', String(missingCnt))
+              });
+            })()
+          : null,
+        el('div', { className: 'form-group' }, [
+          el('label', { style: 'display:flex;align-items:center;gap:8px;cursor:pointer;margin-bottom:10px;' }, [
+            el('input', {
+              type: 'checkbox',
+              checked: state.backupRestore.holdAllPendingForReview,
+              onChange: function (e) { state.backupRestore.holdAllPendingForReview = e.target.checked; }
+            }),
+            el('span', { className: 'small', text: tr.labelHoldPendingReview })
+          ]),
+          el('label', { style: 'display:flex;align-items:center;gap:8px;cursor:pointer;' }, [
+            el('input', {
+              type: 'checkbox',
+              checked: state.backupRestore.restoreConfig,
+              onChange: function (e) { state.backupRestore.restoreConfig = e.target.checked; }
+            }),
+            el('span', { className: 'small', text: tr.labelRestoreConfig })
+          ])
+        ]),
+        el('button', {
+          type: 'button',
+          className: 'btn btn-primary',
+          disabled: state.busy || !state.backupRestore.parsedBackup,
+          onClick: function () {
+            state.busy = true;
+            state.backupRestore.restoreSummary = '';
+            render();
+            runGas('apiImportBackup', state.backupRestore.parsedBackup, {
+              restoreConfig: state.backupRestore.restoreConfig,
+              holdAllPendingForReview: state.backupRestore.holdAllPendingForReview,
+              allowPartialRestore: true
+            }).then(function (res) {
+              var missingLen = (res.skippedMissingPayloads || []).length;
+              var repairedIds = res.repairedLetterIds || [];
+              var conflicts = res.statusConflicts || [];
+              var readErrs = res.transientReadErrors || [];
+              var summaryParts = [
+                '+' + res.restoredCount + ' restored',
+                (res.repairedPayloadsCount || 0) + ' repaired' + (repairedIds.length ? ' (' + repairedIds.join(', ') + ')' : ''),
+                (res.heldForReviewCount || 0) + ' held for review',
+                (res.statusConflictsCount || 0) + ' conflict(s)' + (conflicts.length ? ' (' + conflicts.map(function (cf) {
+                  return cf.letter_id + ': ' + cf.target_status + ' ' + cf.target_progress + ' vs ' + cf.backup_status + ' ' + cf.backup_progress;
+                }).join('; ') + ')' : ''),
+                readErrs.length + ' retryable read/permission error(s)' + (readErrs.length ? ' (' + readErrs.map(function (re) {
+                  return re.letter_id + ' [' + re.error_code + ']';
+                }).join(', ') + ')' : ''),
+                res.skippedDuplicates + ' duplicates skipped',
+                missingLen + ' missing/corrupted payloads skipped.'
+              ];
+              if (res.configRestoreError) {
+                summaryParts.push('config restore failed [' + res.configRestoreError + ']');
+              }
+              state.backupRestore.restoreSummary = summaryParts.join(', ');
+              var hasImportWarning = missingLen > 0 || readErrs.length > 0 || (res.statusConflictsCount || 0) > 0 || Boolean(res.configRestoreError);
+              UI.showToast(tr.msgBackupImported + ' (+' + res.restoredCount + ')', hasImportWarning);
+              state.backupRestore.parsedBackup = null;
+              state.backupRestore.filename = '';
+              return runGas('apiGetBootstrap');
+            }).then(function (boot) {
+              state.letters = boot.letters || [];
+              if (boot && boot.settings) {
+                state.settings = boot.settings;
+                syncSettingsDraftFromSaved(false);
+              }
+              state.health = boot.health || state.health;
+            }).catch(function (err) {
+              UI.showToast(err.message, true);
+            }).finally(function () {
+              state.busy = false;
+              render();
+            });
+          },
+          text: tr.btnImportBackup
+        }),
+        state.backupRestore.restoreSummary
+          ? el('div', { id: 'backup-restore-summary', className: 'notice-box', style: 'margin-top:16px;', text: state.backupRestore.restoreSummary })
+          : null
+      ]),
+
+      // Key Recovery Bundle (Separate flow for UNTIL_DUE letters)
+      el('div', { className: 'card' }, [
+        el('h2', { text: tr.keyRecoveryHeading }),
+        el('p', { className: 'muted', text: tr.keyRecoveryDesc }),
+        el('div', { className: 'form-group' }, [
+          el('button', {
+            type: 'button',
+            className: 'btn btn-gold',
+            disabled: state.busy,
+            onClick: function () {
+              state.backupRestore.keyBundleExportPass = '';
+              state.backupRestore.keyBundleExportPassConfirm = '';
+              state.modal = { type: 'key_bundle_export_confirm' };
+              render();
+            },
+            text: tr.btnExportKeyBundle
+          })
+        ]),
+        state.backupRestore.keyBundleExportStatus
+          ? el('div', {
+              id: 'key-bundle-export-status',
+              className: state.backupRestore.keyBundleExportStatus.isWarning ? 'notice-box notice-warn' : 'notice-box',
+              style: 'margin-bottom:14px;',
+              text: state.backupRestore.keyBundleExportStatus.text
+            })
+          : null,
+        el('div', { className: 'form-group' }, [
+          el('label', { className: 'form-label', for: 'key-bundle-file', text: tr.labelKeyBundleFile }),
+          el('input', {
+            id: 'key-bundle-file',
+            type: 'file',
+            accept: '.json,application/json',
+            className: 'input',
+            onChange: function (e) {
+              var file = e.target.files && e.target.files[0];
+              if (!file) return;
+              var reader = new FileReader();
+              reader.onload = function () {
+                try {
+                  var parsed = JSON.parse(String(reader.result || ''));
+                  if (parsed.format !== 'afterword-key-bundle' || parsed.bundle_version !== 1) {
+                    throw new Error('INVALID_KEY_BUNDLE');
+                  }
+                  state.backupRestore.keyBundleParsed = parsed;
+                  state.backupRestore.keyBundleFilename = file.name;
+                  state.backupRestore.keyBundleSummary = '';
+                  render();
+                } catch (err) {
+                  state.backupRestore.keyBundleParsed = null;
+                  state.backupRestore.keyBundleFilename = '';
+                  UI.showToast('INVALID_KEY_BUNDLE', true);
+                  render();
+                }
+              };
+              reader.readAsText(file);
+            }
+          })
+        ]),
+        el('div', { className: 'form-group' }, [
+          el('label', { className: 'form-label', for: 'key-bundle-import-pass', text: tr.labelKeyBundlePass }),
+          el('input', {
+            id: 'key-bundle-import-pass',
+            type: 'password',
+            className: 'input',
+            autocomplete: 'off',
+            value: state.backupRestore.keyBundleImportPass,
+            onInput: function (e) { state.backupRestore.keyBundleImportPass = e.target.value; }
+          })
+        ]),
+        el('button', {
+          type: 'button',
+          className: 'btn btn-primary',
+          disabled: state.busy || !state.backupRestore.keyBundleParsed,
+          onClick: async function () {
+            if (!state.backupRestore.keyBundleImportPass) {
+              UI.showToast(tr.errPassphraseShort, true);
+              return;
+            }
+            state.busy = true;
+            state.backupRestore.keyBundleSummary = '';
+            render();
+            try {
+              var decryptedBundle = await Crypto.decryptKeyBundle(
+                state.backupRestore.keyBundleParsed,
+                state.backupRestore.keyBundleImportPass
+              );
+              var importRes = await runGas('apiImportSealKeys', decryptedBundle.keys, {});
+              var rejectedStr = '';
+              if (importRes.rejectedKeys && importRes.rejectedKeys.length > 0) {
+                rejectedStr = ' Rejected: ' + importRes.rejectedKeys.map(function (rk) {
+                  return rk.letter_id + ' (' + rk.reason + ')';
+                }).join(', ') + '.';
+              }
+              state.backupRestore.keyBundleSummary =
+                importRes.importedCount + ' keys imported, ' +
+                (importRes.skippedAlreadyValidCount || 0) + ' existing valid skipped, ' +
+                importRes.unlockedFutureCount + ' unlocked, ' +
+                importRes.heldForReviewCount + ' held for review, ' +
+                importRes.remainingMissingKeyIds.length + ' still missing keys.' +
+                rejectedStr;
+              state.backupRestore.keyBundleParsed = null;
+              state.backupRestore.keyBundleFilename = '';
+              state.backupRestore.keyBundleImportPass = '';
+              UI.showToast(
+                tr.msgKeyBundleImported,
+                importRes.remainingMissingKeyIds.length > 0 || (importRes.rejectedKeys && importRes.rejectedKeys.length > 0)
+              );
+              var boot = await runGas('apiGetBootstrap');
+              state.letters = boot.letters || [];
+              state.health = boot.health || state.health;
+            } catch (err) {
+              UI.showToast(err && err.message === 'DECRYPTION_FAILED' ? tr.errKeyBundleDecrypt : (err.message || 'INVALID_KEY_BUNDLE'), true);
+            } finally {
+              state.busy = false;
+              render();
+            }
+          },
+          text: tr.btnImportKeyBundle
+        }),
+        state.backupRestore.keyBundleSummary
+          ? el('div', { className: 'notice-box', style: 'margin-top:16px;', text: state.backupRestore.keyBundleSummary })
+          : null
+      ]),
+
+      // Offline Guide
+      el('div', { className: 'card' }, [
+        el('h2', { text: tr.offlineGuideHeading }),
+        el('p', { className: 'muted', style: 'margin-bottom:0;', text: tr.offlineGuideBody })
+      ])
+    ]);
+  }
+
+  function diagTile(label, value) {
+    return el('div', { className: 'diag-item' }, [
+      el('div', { className: 'small muted', text: label }),
+      el('div', { style: 'font-weight:600;margin-top:4px;', text: value })
+    ]);
+  }
+
+  function renderModal() {
+    if (!state.modal) return null;
+    var tr = t();
+
+    if (state.modal.type === 'seal_confirm') {
+      var scheduledIso = state.modal.scheduledIso;
+      var confirmedRecipient = state.modal.confirmedRecipient || state.settings.recipientEmail;
+      var formattedDate = UI.formatTimestamp(scheduledIso, state.settings.timezone, state.settings.language);
+      var countdown = UI.formatCountdown(scheduledIso, Date.now(), tr);
+      var confirmUntilDue = state.compose.mode === 'until_due';
+
+      return el('div', {
+        className: 'modal-backdrop',
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-labelledby': 'seal-modal-title'
+      }, [
+        el('div', { className: 'modal-panel' }, [
+          el('h2', { id: 'seal-modal-title', text: tr.sealConfirmTitle }),
+          el('p', { className: 'muted', text: tr.sealConfirmDesc }),
+          state.modal.recipientChangedNotice
+            ? el('div', { className: 'notice-box notice-warn', style: 'margin-bottom:16px;', text: tr.sealRecipientChangedWarn })
+            : null,
+          state.modal.sealConflictError
+            ? el('div', { className: 'notice-box notice-warn', style: 'margin-bottom:16px;', text: tr.sealConflictWarn })
+            : null,
+          el('div', { className: 'meta-list', style: 'margin-bottom:16px;' }, [
+            el('div', { className: 'meta-key', text: tr.metaMode }),
+            el('div', { className: 'meta-val', text: confirmUntilDue ? tr.mode_UNTIL_DUE : tr.mode_PASSPHRASE }),
+            el('div', { className: 'meta-key', text: tr.sealConfirmDelivery }),
+            el('div', { className: 'meta-val', text: formattedDate + ' (' + state.settings.timezone + ')' }),
+            el('div', { className: 'meta-key', text: tr.labelUtcEquivalent }),
+            el('div', { className: 'meta-val mono', text: scheduledIso }),
+            el('div', { className: 'meta-key', text: tr.sealConfirmCountdown }),
+            el('div', { className: 'meta-val', text: countdown }),
+            el('div', { className: 'meta-key', text: tr.sealConfirmRecipient }),
+            el('div', { className: 'meta-val mono', text: confirmedRecipient }),
+            el('div', { className: 'meta-key', text: tr.sealConfirmCrypto }),
+            el('div', { className: 'meta-val small', text: confirmUntilDue ? tr.sealConfirmCryptoUntilDueVal : tr.sealConfirmCryptoVal })
+          ]),
+          state.modal.deliveryFormat === 'PLAIN_TEXT_ONLY' && confirmUntilDue
+            ? el('div', { className: 'notice-box small', style: 'margin-bottom:12px;', text: tr.sealPlainTextNote })
+            : null,
+          el('div', { className: 'notice-box notice-warn', text: confirmUntilDue ? tr.sealConfirmWarningUntilDue1 : tr.sealConfirmWarning1 }),
+          el('div', { className: 'notice-box', text: confirmUntilDue ? tr.sealConfirmWarningUntilDue2 : tr.sealConfirmWarning2 }),
+          el('div', { style: 'display:flex;justify-content:flex-end;gap:10px;margin-top:18px;' }, [
+            el('button', {
+              type: 'button',
+              className: 'btn btn-ghost',
+              disabled: state.busy,
+              onClick: function () { state.modal = null; render(); },
+              text: tr.btnCancelModal
+            }),
+            el('button', {
+              type: 'button',
+              className: 'btn btn-primary',
+              disabled: state.busy || Boolean(state.modal.sealConflictError),
+              onClick: function () { executeSealLetter(scheduledIso, confirmedRecipient); },
+              text: state.busy ? tr.sealingProgress : tr.btnConfirmSeal
+            })
+          ])
+        ])
+      ]);
+    }
+
+    if (state.modal.type === 'key_bundle_export_confirm') {
+      return el('div', {
+        className: 'modal-backdrop',
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-labelledby': 'key-bundle-modal-title'
+      }, [
+        el('div', { className: 'modal-panel' }, [
+          el('h2', { id: 'key-bundle-modal-title', text: tr.keyBundleModalTitle }),
+          el('p', { className: 'muted', text: tr.keyBundleModalDesc }),
+          el('div', { className: 'form-group' }, [
+            el('label', { className: 'form-label', for: 'kb-export-pass', text: tr.labelKeyBundlePass }),
+            el('input', {
+              id: 'kb-export-pass',
+              type: 'password',
+              className: 'input',
+              autocomplete: 'new-password',
+              value: state.backupRestore.keyBundleExportPass,
+              onInput: function (e) { state.backupRestore.keyBundleExportPass = e.target.value; }
+            })
+          ]),
+          el('div', { className: 'form-group' }, [
+            el('label', { className: 'form-label', for: 'kb-export-pass-confirm', text: tr.labelPassphraseConfirm }),
+            el('input', {
+              id: 'kb-export-pass-confirm',
+              type: 'password',
+              className: 'input',
+              autocomplete: 'new-password',
+              value: state.backupRestore.keyBundleExportPassConfirm,
+              onInput: function (e) { state.backupRestore.keyBundleExportPassConfirm = e.target.value; }
+            })
+          ]),
+          el('div', { style: 'display:flex;justify-content:flex-end;gap:10px;margin-top:18px;' }, [
+            el('button', {
+              type: 'button',
+              className: 'btn btn-ghost',
+              disabled: state.busy,
+              onClick: function () { state.modal = null; render(); },
+              text: tr.btnCancelModal
+            }),
+            el('button', {
+              type: 'button',
+              className: 'btn btn-primary',
+              disabled: state.busy,
+              onClick: async function () {
+                var p1 = state.backupRestore.keyBundleExportPass;
+                var p2 = state.backupRestore.keyBundleExportPassConfirm;
+                if (p1.length < 8) {
+                  UI.showToast(tr.errPassphraseShort, true);
+                  return;
+                }
+                if (p1 !== p2) {
+                  UI.showToast(tr.errPassphraseMismatch, true);
+                  return;
+                }
+                state.busy = true;
+                render();
+                try {
+                  var res = await runGas('apiExportSealKeys');
+                  var keyCount = (res && res.keyCount) || 0;
+                  var missingIds = (res && Array.isArray(res.missingKeyLetterIds)) ? res.missingKeyLetterIds : [];
+                  var missingPending = (res && Array.isArray(res.missingPendingKeyIds)) ? res.missingPendingKeyIds : [];
+                  var missingSent = (res && Array.isArray(res.missingSentKeyIds)) ? res.missingSentKeyIds : [];
+                  var detailParts = [];
+                  if (missingPending.length > 0) {
+                    detailParts.push(tr.keyBundleMissingPendingDetail.replace('{ids}', missingPending.join(', ')));
+                  }
+                  if (missingSent.length > 0) {
+                    detailParts.push(tr.keyBundleMissingSentDetail.replace('{ids}', missingSent.join(', ')));
+                  }
+                  var detailsStr = detailParts.join('; ') || missingIds.join(', ');
+
+                  if (keyCount === 0 && missingIds.length === 0) {
+                    state.backupRestore.keyBundleExportStatus = {
+                      isWarning: false,
+                      text: tr.keyBundleExportNoneNeeded
+                    };
+                    UI.showToast(tr.keyBundleExportNoneNeeded, false);
+                    state.modal = null;
+                    return;
+                  }
+                  if (keyCount === 0 && missingIds.length > 0) {
+                    var allMissingMsg = tr.keyBundleExportAllMissing
+                      .replace('{missingCount}', String(missingIds.length))
+                      .replace('{details}', detailsStr);
+                    state.backupRestore.keyBundleExportStatus = {
+                      isWarning: true,
+                      text: allMissingMsg
+                    };
+                    UI.showToast(allMissingMsg, true);
+                    state.modal = null;
+                    return;
+                  }
+
+                  var encryptedBundle = await Crypto.encryptKeyBundle(res.keys, p1);
+                  var stamp = new Date().toISOString().slice(0, 10);
+                  UI.downloadTextFile('afterword-key-bundle-' + stamp + '.json', JSON.stringify(encryptedBundle, null, 2));
+                  state.backupRestore.keyBundleExportPass = '';
+                  state.backupRestore.keyBundleExportPassConfirm = '';
+                  state.modal = null;
+
+                  if (missingIds.length > 0) {
+                    var partialMsg = tr.keyBundleExportPartial
+                      .replace('{count}', String(keyCount))
+                      .replace('{missingCount}', String(missingIds.length))
+                      .replace('{details}', detailsStr);
+                    state.backupRestore.keyBundleExportStatus = {
+                      isWarning: true,
+                      text: partialMsg
+                    };
+                    UI.showToast(partialMsg, true);
+                  } else {
+                    var completeMsg = tr.keyBundleExportComplete.replace('{count}', String(keyCount));
+                    state.backupRestore.keyBundleExportStatus = {
+                      isWarning: false,
+                      text: completeMsg
+                    };
+                    UI.showToast(completeMsg, false);
+                  }
+                } catch (err) {
+                  UI.showToast(err.message || 'INTERNAL_ERROR', true);
+                } finally {
+                  state.busy = false;
+                  render();
+                }
+              },
+              text: tr.btnConfirmExportKeys
+            })
+          ])
+        ])
+      ]);
+    }
+
+    if (state.modal.type === 'read_sent_letter' && state.modal.letter) {
+      var rl = state.modal.letter;
+      var readMetaRows = [
+        el('div', { className: 'meta-key', text: tr.metaLetterId }),
+        el('div', { className: 'meta-val mono', text: rl.id || '' }),
+        el('div', { className: 'meta-key', text: tr.metaCreated }),
+        el('div', { className: 'meta-val', text: UI.formatTimestamp(rl.created_at_utc, state.settings.timezone, state.settings.language) }),
+        el('div', { className: 'meta-key', text: tr.metaScheduled }),
+        el('div', { className: 'meta-val', text: UI.formatTimestamp(rl.scheduled_at_utc, state.settings.timezone, state.settings.language) }),
+        el('div', { className: 'meta-key', text: tr.metaSentAt }),
+        el('div', { className: 'meta-val', text: UI.formatTimestamp(rl.sent_at_utc, state.settings.timezone, state.settings.language) })
+      ];
+      if (rl.mood) {
+        readMetaRows.push(el('div', { className: 'meta-key', text: tr.readModalMetaMood }));
+        readMetaRows.push(el('div', { className: 'meta-val', text: rl.mood }));
+      }
+      if (Array.isArray(rl.tags) && rl.tags.length > 0) {
+        readMetaRows.push(el('div', { className: 'meta-key', text: tr.readModalMetaTags }));
+        readMetaRows.push(el('div', { className: 'meta-val', text: rl.tags.join(', ') }));
+      }
+
+      return el('div', {
+        className: 'modal-backdrop',
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-labelledby': 'read-modal-title'
+      }, [
+        el('div', { className: 'modal-panel', style: 'max-width:720px;max-height:86vh;overflow-y:auto;' }, [
+          el('div', { className: 'small muted', style: 'text-transform:uppercase;letter-spacing:1.4px;margin-bottom:8px;', text: tr.readModalTitle }),
+          el('h2', { id: 'read-modal-title', style: 'margin:0 0 18px 0;', text: rl.title || '' }),
+          el('div', { className: 'meta-list', style: 'margin-bottom:24px;' }, readMetaRows),
+          el('div', {
+            style: 'white-space:pre-wrap;word-break:break-word;line-height:1.85;border-top:1px solid #262626;border-bottom:1px solid #262626;padding:24px 0;margin-bottom:20px;',
+            text: rl.content || ''
+          }),
+          el('div', { style: 'display:flex;justify-content:flex-end;' }, [
+            el('button', {
+              type: 'button',
+              className: 'btn btn-primary',
+              onClick: function () { state.modal = null; render(); },
+              text: tr.btnClose
+            })
+          ])
+        ])
+      ]);
+    }
+
+    if (state.modal.type === 'cancel_confirm') {
+      var targetId = state.modal.letterId;
+      var cancelOpts = state.modal.cancelOpts || {};
+      return el('div', {
+        className: 'modal-backdrop',
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-labelledby': 'cancel-modal-title'
+      }, [
+        el('div', { className: 'modal-panel' }, [
+          el('h2', { id: 'cancel-modal-title', text: tr.confirmCancelTitle }),
+          el('p', { className: 'muted', text: tr.confirmCancelBody }),
+          el('div', { style: 'display:flex;justify-content:flex-end;gap:10px;margin-top:18px;' }, [
+            el('button', {
+              type: 'button',
+              className: 'btn btn-ghost',
+              disabled: state.busy,
+              onClick: function () { state.modal = null; render(); },
+              text: tr.btnCancelModal
+            }),
+            el('button', {
+              type: 'button',
+              className: 'btn btn-danger',
+              disabled: state.busy,
+              onClick: function () { handleCancelLetter(targetId, false, cancelOpts); },
+              text: tr.confirmActionYes
+            })
+          ])
+        ])
+      ]);
+    }
+
+    return null;
+  }
+
+  function render() {
+    var root = document.getElementById('app-root');
+    if (!root) return;
+    while (root.firstChild) {
+      root.removeChild(root.firstChild);
+    }
+
+    var tr = t();
+    document.documentElement.lang = state.settings.language === 'vi' ? 'vi' : 'en';
+
+    var mainContent;
+    if (state.loading) {
+      mainContent = el('div', { style: 'padding:48px 0;' }, [
+        el('div', { className: 'muted', text: 'Opening your private capsule...' })
+      ]);
+    } else if (state.view === 'compose') {
+      mainContent = renderCompose();
+    } else if (state.view === 'sealed') {
+      mainContent = renderSealedConfirmation();
+    } else if (state.view === 'vault') {
+      mainContent = renderVault();
+    } else if (state.view === 'settings') {
+      mainContent = renderSettings();
+    } else {
+      mainContent = renderHome();
+    }
+
+    root.appendChild(el('a', { className: 'skip-link', href: '#main-content', text: tr.skipToContent }));
+    root.appendChild(renderHeader());
+    root.appendChild(el('main', { id: 'main-content', className: 'main-container', tabindex: '-1' }, [mainContent]));
+    root.appendChild(el('footer', { className: 'app-footer' }, [
+      el('span', { text: tr.brandName + ' — "' + tr.tagline + '"' })
+    ]));
+
+    var modalEl = renderModal();
+    if (modalEl) {
+      root.appendChild(modalEl);
+    }
+  }
+
+  function startCountdownTicker() {
+    if (countdownTimerId) clearInterval(countdownTimerId);
+    countdownTimerId = setInterval(function () {
+      if (state.view !== 'vault') return;
+      var tr = t();
+      var nowMs = Date.now();
+      var nodes = document.querySelectorAll('[data-countdown-id]');
+      for (var i = 0; i < nodes.length; i++) {
+        var id = nodes[i].getAttribute('data-countdown-id');
+        for (var j = 0; j < state.letters.length; j++) {
+          if (state.letters[j].id === id) {
+            nodes[i].textContent = UI.formatCountdown(state.letters[j].scheduled_at_utc, nowMs, tr);
+            break;
+          }
+        }
+      }
+    }, 30000);
+  }
+
+  function boot() {
+    render();
+    startCountdownTicker();
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && state.modal && !state.busy) {
+        state.modal = null;
+        render();
+      }
+    });
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'visible' && (state.view === 'vault' || state.view === 'settings' || state.view === 'home')) {
+        refreshVaultAndHealth();
+      }
+    });
+    window.addEventListener('focus', function () {
+      if (state.view === 'vault' || state.view === 'settings' || state.view === 'home') {
+        refreshVaultAndHealth();
+      }
+    });
+
+    runGas('apiGetBootstrap')
+      .then(function (data) {
+        state.ownerEmail = data.ownerEmail || '';
+        if (data.settings) {
+          state.settings = data.settings;
+          syncSettingsDraftFromSaved(true);
+        }
+        state.letters = data.letters || [];
+        state.health = data.health || null;
+        state.loading = false;
+        render();
+      })
+      .catch(function (err) {
+        state.loading = false;
+        render();
+        UI.showToast(err.message || 'BOOTSTRAP_FAILED', true);
+      });
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot);
+  } else {
+    boot();
+  }
+})();
+</script>

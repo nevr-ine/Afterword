@@ -1,0 +1,665 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Afterword — Offline Letter Reader</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg-primary: #0A0A0A;
+      --text-primary: #F5F5F5;
+      --text-secondary: #A0A0A0;
+      --text-muted: #6E6E6E;
+      --border-hairline: #222222;
+      --border-control: #3A3A3A;
+      --err: #E06C75;
+      --font-sans: 'Inter', 'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Arial, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg-primary);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      line-height: 1.7;
+      padding: 0 24px 96px;
+    }
+    .wrap { max-width: 760px; margin: 0 auto; }
+    .topbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 16px;
+      padding: 20px 0;
+      margin-bottom: 72px;
+      border-bottom: 1px solid var(--border-hairline);
+    }
+    .brand {
+      font-size: 0.82rem;
+      font-weight: 600;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+    }
+    .lang-switch {
+      display: inline-flex;
+      gap: 10px;
+    }
+    .lang-btn {
+      background: transparent;
+      border: none;
+      border-bottom: 1px solid transparent;
+      color: var(--text-muted);
+      padding: 2px 0;
+      cursor: pointer;
+      font-size: 0.72rem;
+      letter-spacing: 0.12em;
+    }
+    .lang-btn.active {
+      color: var(--text-primary);
+      border-bottom-color: var(--text-primary);
+      font-weight: 600;
+    }
+    h1 { font-size: clamp(2rem, 4.8vw, 2.8rem); font-weight: 300; letter-spacing: -0.03em; margin: 0 0 20px; line-height: 1.15; }
+    h2 { font-size: 1.6rem; font-weight: 300; letter-spacing: -0.02em; margin: 0 0 20px; }
+    .card {
+      margin-bottom: 64px;
+    }
+    .drop-zone {
+      border: 1px dashed var(--border-control);
+      padding: 24px;
+      margin: 28px 0 20px;
+    }
+    .drop-zone.dragover {
+      border-color: var(--text-primary);
+    }
+    label {
+      display: block;
+      font-size: 0.72rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.12em;
+      color: var(--text-secondary);
+      margin-bottom: 10px;
+    }
+    input[type="password"], input[type="text"], input[type="file"] {
+      width: 100%;
+      padding: 12px 14px;
+      background: var(--bg-primary);
+      color: var(--text-primary);
+      border: 1px solid var(--border-control);
+      border-radius: 0;
+      font-size: 0.95rem;
+    }
+    .pass-row { display: flex; gap: 10px; }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 14px 28px;
+      border-radius: 0;
+      border: 1px solid var(--text-primary);
+      font-size: 0.74rem;
+      font-weight: 500;
+      text-transform: uppercase;
+      letter-spacing: 0.12em;
+      cursor: pointer;
+    }
+    .btn-primary { background: var(--text-primary); color: var(--bg-primary); }
+    .btn-primary:hover { background: var(--bg-primary); color: var(--text-primary); }
+    .btn-gold, .btn-ghost { background: transparent; color: var(--text-primary); }
+    .btn-gold:hover, .btn-ghost:hover { background: var(--text-primary); color: var(--bg-primary); }
+    .btn:disabled { opacity: 0.4; cursor: not-allowed; }
+    button:focus-visible, input:focus-visible { outline: 2px solid var(--text-primary); outline-offset: 3px; }
+    .meta-grid {
+      display: grid;
+      grid-template-columns: 160px 1fr;
+      gap: 8px 16px;
+      font-size: 0.86rem;
+      margin: 24px 0;
+      padding: 16px 0;
+      border-top: 1px solid var(--border-hairline);
+      border-bottom: 1px solid var(--border-hairline);
+    }
+    .meta-k { color: var(--text-muted); }
+    .meta-v { color: var(--text-primary); font-family: var(--font-mono); word-break: break-word; }
+    .error-box {
+      padding: 10px 0 10px 14px;
+      border-left: 2px solid var(--err);
+      color: var(--err);
+      margin-top: 20px;
+      font-size: 0.9rem;
+    }
+    .paper {
+      border-top: 1px solid var(--border-hairline);
+      padding-top: 48px;
+      animation: letterReveal 0.25s ease-out;
+    }
+    @keyframes letterReveal {
+      from { opacity: 0; }
+      to { opacity: 1; }
+    }
+    .paper-meta {
+      font-size: 0.85rem;
+      color: var(--text-muted);
+      margin-bottom: 24px;
+    }
+    .paper-title {
+      font-size: 1.85rem;
+      font-weight: 300;
+      letter-spacing: -0.02em;
+      color: var(--text-primary);
+      margin: 0 0 24px;
+    }
+    .paper-content {
+      font-family: var(--font-sans);
+      font-size: 1.04rem;
+      line-height: 1.85;
+      white-space: pre-wrap;
+      word-break: break-word;
+      margin: 0 0 36px;
+    }
+    .tag-row { display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 24px; }
+    .tag-pill {
+      color: var(--text-secondary);
+      font-size: 0.8rem;
+      letter-spacing: 0.04em;
+    }
+    .actions { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 28px; }
+    .hidden { display: none !important; }
+    .muted { color: var(--text-secondary); font-size: 0.98rem; }
+    @media (max-width: 640px) {
+      body { padding: 0 20px 64px; }
+      .topbar { margin-bottom: 48px; }
+      .meta-grid { grid-template-columns: 120px 1fr; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .paper { animation: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <div class="topbar">
+      <div class="brand">
+        <span>Afterword</span>
+      </div>
+      <div class="lang-switch" role="group" aria-label="Language">
+        <button type="button" class="lang-btn active" id="lang-en">EN</button>
+        <button type="button" class="lang-btn" id="lang-vi">VI</button>
+      </div>
+    </div>
+
+    <section class="card" aria-labelledby="reader-heading">
+      <h1 id="reader-heading">Offline Letter Reader</h1>
+      <p class="muted" id="reader-subtitle">Decrypt your sealed time-capsule letter locally in your browser. Zero network requests, zero tracking, nothing saved.</p>
+
+      <div class="drop-zone" id="drop-zone">
+        <label for="file-input" id="file-label">Choose or drop your encrypted letter (.json)</label>
+        <input id="file-input" type="file" accept=".json,application/json">
+      </div>
+
+      <div id="envelope-meta" class="meta-grid hidden" aria-live="polite"></div>
+
+      <div style="margin-top:16px;">
+        <label for="passphrase-input" id="pass-label">Encryption Passphrase</label>
+        <div class="pass-row">
+          <input id="passphrase-input" type="password" autocomplete="off" placeholder="Enter your passphrase">
+          <button type="button" class="btn btn-ghost" id="toggle-pass-btn">Show</button>
+        </div>
+      </div>
+
+      <div class="actions">
+        <button type="button" class="btn btn-primary" id="decrypt-btn">Open &amp; Decrypt Letter</button>
+        <button type="button" class="btn btn-ghost" id="clear-btn">Lock &amp; Clear</button>
+      </div>
+
+      <div id="error-box" class="error-box hidden" role="alert"></div>
+    </section>
+
+    <article id="letter-view" class="paper hidden" aria-live="polite">
+      <div class="paper-meta" id="paper-meta"></div>
+      <h2 class="paper-title" id="paper-title"></h2>
+      <div class="tag-row hidden" id="paper-tags"></div>
+      <pre class="paper-content" id="paper-content"></pre>
+      <div class="actions">
+        <button type="button" class="btn btn-gold" id="export-txt-btn">Export Plaintext (.txt)</button>
+        <button type="button" class="btn btn-ghost" id="close-letter-btn">Close &amp; Wipe From Screen</button>
+      </div>
+    </article>
+  </main>
+
+  <script>
+  window.AfterwordCrypto = (function () {
+    'use strict';
+
+    var FORMAT = 'afterword-encrypted-letter';
+    var FORMAT_VERSION = 1;
+    var CIPHER = 'AES-256-GCM';
+    var KDF = 'PBKDF2-HMAC-SHA256';
+    var DEFAULT_ITERATIONS = 600000;
+    var SALT_BYTES = 16;
+    var IV_BYTES = 12;
+    var TAG_BITS = 128;
+    var AAD_STRING = 'afterword-encrypted-letter:v1';
+
+    function getCrypto_() {
+      var c = (typeof globalThis !== 'undefined' && globalThis.crypto) ||
+        (typeof window !== 'undefined' && window.crypto);
+      if (!c || !c.subtle || typeof c.getRandomValues !== 'function') {
+        throw new Error('WEB_CRYPTO_UNAVAILABLE');
+      }
+      return c;
+    }
+
+    function base64ToBytes_(b64) {
+      if (typeof b64 !== 'string' || b64.length === 0 || b64.length % 4 !== 0) {
+        throw new Error('INVALID_BASE64');
+      }
+      if (!/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) {
+        throw new Error('INVALID_BASE64');
+      }
+      var bin = atob(b64);
+      var out = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) {
+        out[i] = bin.charCodeAt(i);
+      }
+      return out;
+    }
+
+    function validateEnvelope(envelope) {
+      if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope)) {
+        throw new Error('INVALID_ENVELOPE');
+      }
+      if (envelope.format !== FORMAT || envelope.format_version !== FORMAT_VERSION) {
+        throw new Error('UNSUPPORTED_FORMAT');
+      }
+      var cr = envelope.crypto;
+      if (!cr || typeof cr !== 'object' || Array.isArray(cr)) {
+        throw new Error('INVALID_CRYPTO_HEADER');
+      }
+      if (cr.cipher !== CIPHER || cr.kdf !== KDF) {
+        throw new Error('UNSUPPORTED_ALGORITHM');
+      }
+      if (typeof cr.iterations !== 'number' || !Number.isInteger(cr.iterations) || cr.iterations < 100000 || cr.iterations > 5000000) {
+        throw new Error('INVALID_KDF_ITERATIONS');
+      }
+      if (cr.tag_length_bits !== TAG_BITS || cr.aad !== AAD_STRING) {
+        throw new Error('INVALID_CRYPTO_PARAMS');
+      }
+      var salt = base64ToBytes_(cr.salt_b64);
+      var iv = base64ToBytes_(cr.iv_b64);
+      var ciphertext = base64ToBytes_(envelope.ciphertext_b64);
+      if (salt.length < 16 || salt.length > 64) {
+        throw new Error('INVALID_SALT_LENGTH');
+      }
+      if (iv.length !== IV_BYTES) {
+        throw new Error('INVALID_IV_LENGTH');
+      }
+      if (ciphertext.length < 17) {
+        throw new Error('INVALID_CIPHERTEXT');
+      }
+      return { salt: salt, iv: iv, ciphertext: ciphertext };
+    }
+
+    async function deriveAesKey_(passphrase, salt, iterations, usages) {
+      var c = getCrypto_();
+      if (typeof passphrase !== 'string' || passphrase.length === 0) {
+        throw new Error('EMPTY_PASSPHRASE');
+      }
+      var encoder = new TextEncoder();
+      var baseKey = await c.subtle.importKey(
+        'raw',
+        encoder.encode(passphrase),
+        { name: 'PBKDF2' },
+        false,
+        ['deriveKey']
+      );
+      return c.subtle.deriveKey(
+        {
+          name: 'PBKDF2',
+          salt: salt,
+          iterations: iterations,
+          hash: 'SHA-256'
+        },
+        baseKey,
+        {
+          name: 'AES-GCM',
+          length: 256
+        },
+        false,
+        usages
+      );
+    }
+
+    async function decryptLetter(envelope, passphrase) {
+      var c = getCrypto_();
+      var parts = validateEnvelope(envelope);
+      var encoder = new TextEncoder();
+      var decoder = new TextDecoder('utf-8', { fatal: true });
+
+      var key = await deriveAesKey_(passphrase, parts.salt, envelope.crypto.iterations, ['decrypt']);
+      var plainBuf;
+      try {
+        plainBuf = await c.subtle.decrypt(
+          {
+            name: 'AES-GCM',
+            iv: parts.iv,
+            additionalData: encoder.encode(envelope.crypto.aad),
+            tagLength: envelope.crypto.tag_length_bits
+          },
+          key,
+          parts.ciphertext
+        );
+      } catch (e) {
+        throw new Error('DECRYPTION_FAILED');
+      }
+
+      var jsonText = decoder.decode(new Uint8Array(plainBuf));
+      var parsed = JSON.parse(jsonText);
+      if (!parsed || typeof parsed !== 'object') {
+        throw new Error('INVALID_PLAINTEXT_PAYLOAD');
+      }
+      return parsed;
+    }
+
+    return {
+      FORMAT: FORMAT,
+      FORMAT_VERSION: FORMAT_VERSION,
+      DEFAULT_ITERATIONS: DEFAULT_ITERATIONS,
+      validateEnvelope: validateEnvelope,
+      decryptLetter: decryptLetter
+    };
+  })();
+
+  (function () {
+    'use strict';
+
+    var STRINGS = {
+      en: {
+        heading: 'Offline Letter Reader',
+        subtitle: 'Decrypt your sealed time-capsule letter locally in your browser. Zero network requests, zero tracking, nothing saved.',
+        fileLabel: 'Choose or drop your encrypted letter (.json)',
+        passLabel: 'Encryption Passphrase',
+        passPlaceholder: 'Enter your passphrase',
+        show: 'Show',
+        hide: 'Hide',
+        decryptBtn: 'Open & Decrypt Letter',
+        decrypting: 'Deriving key & decrypting...',
+        clearBtn: 'Lock & Clear',
+        exportTxtBtn: 'Export Plaintext (.txt)',
+        closeBtn: 'Close & Wipe From Screen',
+        errNoFile: 'Please select an encrypted Afterword .json file first.',
+        errInvalidFile: 'Invalid or unsupported Afterword encrypted file.',
+        errNoPass: 'Please enter your passphrase.',
+        errDecrypt: 'Decryption failed. Either the passphrase is incorrect or the file was altered.',
+        metaId: 'Letter ID',
+        metaCreated: 'Created (UTC)',
+        metaScheduled: 'Scheduled (UTC)',
+        metaCipher: 'Encryption',
+        writtenOn: 'Written on',
+        moodLabel: 'Mood'
+      },
+      vi: {
+        heading: 'Trình Đọc Thư Offline',
+        subtitle: 'Giải mã bức thư của bạn hoàn toàn trên trình duyệt cá nhân. Không kết nối mạng, không theo dõi, không lưu dữ liệu.',
+        fileLabel: 'Chọn hoặc kéo thả tệp thư đã mã hóa (.json)',
+        passLabel: 'Mật khẩu giải mã',
+        passPlaceholder: 'Nhập mật khẩu của bạn',
+        show: 'Hiện',
+        hide: 'Ẩn',
+        decryptBtn: 'Mở & Giải mã thư',
+        decrypting: 'Đang tạo khóa & giải mã...',
+        clearBtn: 'Khóa & Xóa màn hình',
+        exportTxtBtn: 'Xuất bản rõ (.txt)',
+        closeBtn: 'Đóng & Xóa khỏi màn hình',
+        errNoFile: 'Vui lòng chọn tệp thư mã hóa Afterword (.json) trước.',
+        errInvalidFile: 'Tệp không hợp lệ hoặc không đúng định dạng Afterword.',
+        errNoPass: 'Vui lòng nhập mật khẩu.',
+        errDecrypt: 'Giải mã thất bại. Mật khẩu không đúng hoặc tệp đã bị thay đổi.',
+        metaId: 'Mã thư',
+        metaCreated: 'Ngày viết (UTC)',
+        metaScheduled: 'Ngày gửi (UTC)',
+        metaCipher: 'Thuật toán',
+        writtenOn: 'Viết vào',
+        moodLabel: 'Tâm trạng'
+      }
+    };
+
+    var lang = 'en';
+    var currentEnvelope = null;
+    var currentPlaintext = null;
+
+    var elHeading = document.getElementById('reader-heading');
+    var elSubtitle = document.getElementById('reader-subtitle');
+    var elFileLabel = document.getElementById('file-label');
+    var elFileInput = document.getElementById('file-input');
+    var elDropZone = document.getElementById('drop-zone');
+    var elMeta = document.getElementById('envelope-meta');
+    var elPassLabel = document.getElementById('pass-label');
+    var elPassInput = document.getElementById('passphrase-input');
+    var elTogglePass = document.getElementById('toggle-pass-btn');
+    var elDecryptBtn = document.getElementById('decrypt-btn');
+    var elClearBtn = document.getElementById('clear-btn');
+    var elErrorBox = document.getElementById('error-box');
+    var elLetterView = document.getElementById('letter-view');
+    var elPaperMeta = document.getElementById('paper-meta');
+    var elPaperTitle = document.getElementById('paper-title');
+    var elPaperTags = document.getElementById('paper-tags');
+    var elPaperContent = document.getElementById('paper-content');
+    var elExportBtn = document.getElementById('export-txt-btn');
+    var elCloseBtn = document.getElementById('close-letter-btn');
+    var elLangEn = document.getElementById('lang-en');
+    var elLangVi = document.getElementById('lang-vi');
+
+    function applyLang() {
+      var s = STRINGS[lang];
+      document.documentElement.lang = lang;
+      elHeading.textContent = s.heading;
+      elSubtitle.textContent = s.subtitle;
+      elFileLabel.textContent = s.fileLabel;
+      elPassLabel.textContent = s.passLabel;
+      elPassInput.placeholder = s.passPlaceholder;
+      elTogglePass.textContent = elPassInput.type === 'text' ? s.hide : s.show;
+      elDecryptBtn.textContent = s.decryptBtn;
+      elClearBtn.textContent = s.clearBtn;
+      elExportBtn.textContent = s.exportTxtBtn;
+      elCloseBtn.textContent = s.closeBtn;
+      elLangEn.classList.toggle('active', lang === 'en');
+      elLangVi.classList.toggle('active', lang === 'vi');
+      renderEnvelopeMeta();
+    }
+
+    function showError(msg) {
+      elErrorBox.textContent = msg;
+      elErrorBox.classList.remove('hidden');
+    }
+
+    function hideError() {
+      elErrorBox.textContent = '';
+      elErrorBox.classList.add('hidden');
+    }
+
+    function renderEnvelopeMeta() {
+      while (elMeta.firstChild) elMeta.removeChild(elMeta.firstChild);
+      if (!currentEnvelope) {
+        elMeta.classList.add('hidden');
+        return;
+      }
+      var s = STRINGS[lang];
+      var rows = [
+        [s.metaId, currentEnvelope.letter_id || '—'],
+        [s.metaCreated, currentEnvelope.created_at_utc || '—'],
+        [s.metaScheduled, currentEnvelope.scheduled_at_utc || '—'],
+        [s.metaCipher, currentEnvelope.crypto.cipher + ' / ' + currentEnvelope.crypto.kdf + ' (' + currentEnvelope.crypto.iterations + ')']
+      ];
+      rows.forEach(function (pair) {
+        var k = document.createElement('div');
+        k.className = 'meta-k';
+        k.textContent = pair[0];
+        var v = document.createElement('div');
+        v.className = 'meta-v';
+        v.textContent = pair[1];
+        elMeta.appendChild(k);
+        elMeta.appendChild(v);
+      });
+      elMeta.classList.remove('hidden');
+    }
+
+    function loadJsonFile(file) {
+      hideError();
+      wipeDecryptedView();
+      if (!file) return;
+      var reader = new FileReader();
+      reader.onload = function () {
+        try {
+          var parsed = JSON.parse(String(reader.result || ''));
+          window.AfterwordCrypto.validateEnvelope(parsed);
+          currentEnvelope = parsed;
+          renderEnvelopeMeta();
+        } catch (e) {
+          currentEnvelope = null;
+          renderEnvelopeMeta();
+          showError(STRINGS[lang].errInvalidFile);
+        }
+      };
+      reader.readAsText(file);
+    }
+
+    function wipeDecryptedView() {
+      currentPlaintext = null;
+      elPaperMeta.textContent = '';
+      elPaperTitle.textContent = '';
+      elPaperContent.textContent = '';
+      while (elPaperTags.firstChild) elPaperTags.removeChild(elPaperTags.firstChild);
+      elPaperTags.classList.add('hidden');
+      elLetterView.classList.add('hidden');
+    }
+
+    function clearAll() {
+      wipeDecryptedView();
+      hideError();
+      currentEnvelope = null;
+      elFileInput.value = '';
+      elPassInput.value = '';
+      renderEnvelopeMeta();
+    }
+
+    elFileInput.addEventListener('change', function (e) {
+      loadJsonFile(e.target.files && e.target.files[0]);
+    });
+
+    elDropZone.addEventListener('dragover', function (e) {
+      e.preventDefault();
+      elDropZone.classList.add('dragover');
+    });
+    elDropZone.addEventListener('dragleave', function () {
+      elDropZone.classList.remove('dragover');
+    });
+    elDropZone.addEventListener('drop', function (e) {
+      e.preventDefault();
+      elDropZone.classList.remove('dragover');
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) {
+        loadJsonFile(e.dataTransfer.files[0]);
+      }
+    });
+
+    elTogglePass.addEventListener('click', function () {
+      elPassInput.type = elPassInput.type === 'password' ? 'text' : 'password';
+      elTogglePass.textContent = elPassInput.type === 'text' ? STRINGS[lang].hide : STRINGS[lang].show;
+    });
+
+    elDecryptBtn.addEventListener('click', async function () {
+      hideError();
+      var s = STRINGS[lang];
+      if (!currentEnvelope) {
+        showError(s.errNoFile);
+        return;
+      }
+      var pass = elPassInput.value;
+      if (!pass) {
+        showError(s.errNoPass);
+        return;
+      }
+      elDecryptBtn.disabled = true;
+      elDecryptBtn.textContent = s.decrypting;
+      try {
+        var plain = await window.AfterwordCrypto.decryptLetter(currentEnvelope, pass);
+        currentPlaintext = plain;
+
+        var metaParts = [];
+        if (plain.written_at_utc || currentEnvelope.created_at_utc) {
+          metaParts.push(s.writtenOn + ': ' + (plain.written_at_utc || currentEnvelope.created_at_utc));
+        }
+        if (plain.mood) {
+          metaParts.push(s.moodLabel + ': ' + plain.mood);
+        }
+        elPaperMeta.textContent = metaParts.join('  •  ');
+        elPaperTitle.textContent = plain.title || '(Untitled)';
+        elPaperContent.textContent = plain.content || '';
+
+        while (elPaperTags.firstChild) elPaperTags.removeChild(elPaperTags.firstChild);
+        if (Array.isArray(plain.tags) && plain.tags.length > 0) {
+          plain.tags.forEach(function (tag) {
+            var span = document.createElement('span');
+            span.className = 'tag-pill';
+            span.textContent = String(tag);
+            elPaperTags.appendChild(span);
+          });
+          elPaperTags.classList.remove('hidden');
+        } else {
+          elPaperTags.classList.add('hidden');
+        }
+
+        elLetterView.classList.remove('hidden');
+      } catch (e) {
+        wipeDecryptedView();
+        showError(s.errDecrypt);
+      } finally {
+        elDecryptBtn.disabled = false;
+        elDecryptBtn.textContent = s.decryptBtn;
+      }
+    });
+
+    elExportBtn.addEventListener('click', function () {
+      if (!currentPlaintext) return;
+      var lines = [
+        currentPlaintext.title || 'Afterword Letter',
+        '='.repeat(40),
+        'Written (UTC): ' + (currentPlaintext.written_at_utc || (currentEnvelope && currentEnvelope.created_at_utc) || ''),
+        currentPlaintext.mood ? ('Mood: ' + currentPlaintext.mood) : '',
+        (Array.isArray(currentPlaintext.tags) && currentPlaintext.tags.length) ? ('Tags: ' + currentPlaintext.tags.join(', ')) : '',
+        '',
+        currentPlaintext.content || ''
+      ].filter(function (line, idx) {
+        return idx >= 5 || line !== '';
+      });
+      var blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url;
+      var id = (currentEnvelope && currentEnvelope.letter_id) || 'letter';
+      a.download = 'afterword-' + id + '-plaintext.txt';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+    });
+
+    elClearBtn.addEventListener('click', clearAll);
+    elCloseBtn.addEventListener('click', function () {
+      wipeDecryptedView();
+      elPassInput.value = '';
+    });
+    elLangEn.addEventListener('click', function () { lang = 'en'; applyLang(); });
+    elLangVi.addEventListener('click', function () { lang = 'vi'; applyLang(); });
+
+    applyLang();
+  })();
+  </script>
+</body>
+</html>

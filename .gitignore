@@ -1,0 +1,15 @@
+# Clasp & local secrets
+.clasp.json
+.clasprc.json
+
+# Exported personal letters or backups (never commit personal data)
+afterword-letter-*.json
+afterword-backup-*.json
+afterword-key-bundle-*.json
+*.plaintext.txt
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

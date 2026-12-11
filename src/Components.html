@@ -1,0 +1,301 @@
+<script>
+/**
+ * Afterword — Safe UI Components, Timezone Utilities & Formatters
+ *
+ * Uses textContent-only DOM construction to prevent XSS.
+ */
+window.AfterwordUI = (function () {
+  'use strict';
+
+  function el(tag, attrs, children) {
+    var node = document.createElement(tag);
+    if (attrs) {
+      var keys = Object.keys(attrs);
+      for (var i = 0; i < keys.length; i++) {
+        var k = keys[i];
+        var v = attrs[k];
+        if (v === null || v === undefined || v === false) continue;
+        if (k === 'className') {
+          node.className = v;
+        } else if (k === 'text') {
+          node.textContent = String(v);
+        } else if (k.slice(0, 2) === 'on' && typeof v === 'function') {
+          node.addEventListener(k.slice(2).toLowerCase(), v);
+        } else if (k === 'disabled' || k === 'checked' || k === 'selected' || k === 'required') {
+          node[k] = Boolean(v);
+        } else {
+          node.setAttribute(k, String(v));
+        }
+      }
+    }
+    if (children !== undefined && children !== null) {
+      var list = Array.isArray(children) ? children : [children];
+      for (var j = 0; j < list.length; j++) {
+        var child = list[j];
+        if (child === null || child === undefined || child === false) continue;
+        if (typeof child === 'string' || typeof child === 'number') {
+          node.appendChild(document.createTextNode(String(child)));
+        } else {
+          node.appendChild(child);
+        }
+      }
+    }
+    return node;
+  }
+
+  function createWaxSealSvg(size) {
+    var ns = 'http://www.w3.org/2000/svg';
+    var svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('width', String(size || 32));
+    svg.setAttribute('height', String(size || 32));
+    svg.setAttribute('viewBox', '0 0 40 40');
+    svg.setAttribute('aria-hidden', 'true');
+
+    var outer = document.createElementNS(ns, 'circle');
+    outer.setAttribute('cx', '20');
+    outer.setAttribute('cy', '20');
+    outer.setAttribute('r', '17');
+    outer.setAttribute('fill', '#702F3C');
+    outer.setAttribute('stroke', '#B79A65');
+    outer.setAttribute('stroke-width', '1.8');
+
+    var inner = document.createElementNS(ns, 'circle');
+    inner.setAttribute('cx', '20');
+    inner.setAttribute('cy', '20');
+    inner.setAttribute('r', '12.5');
+    inner.setAttribute('fill', 'none');
+    inner.setAttribute('stroke', 'rgba(242,235,221,0.45)');
+    inner.setAttribute('stroke-width', '1');
+
+    var monogram = document.createElementNS(ns, 'text');
+    monogram.setAttribute('x', '20');
+    monogram.setAttribute('y', '24.5');
+    monogram.setAttribute('text-anchor', 'middle');
+    monogram.setAttribute('fill', '#F2EBDD');
+    monogram.setAttribute('font-family', 'Georgia, serif');
+    monogram.setAttribute('font-size', '14');
+    monogram.textContent = 'A';
+
+    svg.appendChild(outer);
+    svg.appendChild(inner);
+    svg.appendChild(monogram);
+    return svg;
+  }
+
+  function formatTimestamp(isoUtc, timezone, lang) {
+    if (!isoUtc) return '—';
+    var d = new Date(isoUtc);
+    if (isNaN(d.getTime())) return isoUtc;
+    var locale = lang === 'vi' ? 'vi-VN' : 'en-US';
+    try {
+      return new Intl.DateTimeFormat(locale, {
+        timeZone: timezone || 'Asia/Ho_Chi_Minh',
+        year: 'numeric',
+        month: 'short',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false
+      }).format(d);
+    } catch (e) {
+      return isoUtc;
+    }
+  }
+
+  /**
+   * Formats a Date into 'YYYY-MM-DDTHH:mm' in the user's configured IANA timezone.
+   */
+  function toTimezoneLocalInputValue(dateObj, timezone) {
+    var parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: timezone || 'Asia/Ho_Chi_Minh',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false
+    }).formatToParts(dateObj);
+    var map = {};
+    for (var i = 0; i < parts.length; i++) {
+      map[parts[i].type] = parts[i].value;
+    }
+    var hh = map.hour === '24' ? '00' : map.hour;
+    return map.year + '-' + map.month + '-' + map.day + 'T' + hh + ':' + map.minute;
+  }
+
+  function formatUtcOffsetLabel(offsetMinutes) {
+    var sign = offsetMinutes >= 0 ? '+' : '-';
+    var abs = Math.abs(offsetMinutes);
+    var hh = Math.floor(abs / 60);
+    var mm = abs % 60;
+    return 'UTC' + sign + (hh < 10 ? '0' : '') + hh + ':' + (mm < 10 ? '0' : '') + mm;
+  }
+
+  /**
+   * Resolves a 'YYYY-MM-DDTHH:mm' wall-clock string in `timezone`,
+   * distinguishing UNIQUE, NONEXISTENT (spring-forward gap), and AMBIGUOUS (fall-back overlap).
+   */
+  function resolveTimezoneWallTime(wallStr, timezone) {
+    var trimmed = String(wallStr || '').trim();
+    var tz = timezone || 'Asia/Ho_Chi_Minh';
+    var m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(trimmed);
+    if (!m) {
+      return { status: 'INVALID', wallTime: trimmed, timezone: tz, utcIso: '', options: [] };
+    }
+    var targetAsUtcMs = Date.UTC(
+      parseInt(m[1], 10),
+      parseInt(m[2], 10) - 1,
+      parseInt(m[3], 10),
+      parseInt(m[4], 10),
+      parseInt(m[5], 10),
+      0
+    );
+
+    var seenMs = {};
+    var options = [];
+
+    function testCandidate(candMs) {
+      if (seenMs[candMs]) return;
+      var rendered = toTimezoneLocalInputValue(new Date(candMs), tz);
+      if (rendered === trimmed) {
+        seenMs[candMs] = true;
+        var offsetMinutes = Math.round((targetAsUtcMs - candMs) / 60000);
+        options.push({
+          utcIso: new Date(candMs).toISOString(),
+          utcMs: candMs,
+          offsetMinutes: offsetMinutes,
+          offsetLabel: formatUtcOffsetLabel(offsetMinutes)
+        });
+      }
+    }
+
+    // Scan UTC offsets from -15:00 to +15:00 in 15-minute increments to capture DST overlaps/gaps
+    for (var offsetMin = -900; offsetMin <= 900; offsetMin += 15) {
+      testCandidate(targetAsUtcMs - offsetMin * 60000);
+    }
+
+    // Fixed-point refinement for any unusual historical fractional offset
+    var guess = targetAsUtcMs;
+    for (var iter = 0; iter < 3; iter++) {
+      var r = toTimezoneLocalInputValue(new Date(guess), tz);
+      var rm = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(r);
+      if (!rm) break;
+      var rUtcMs = Date.UTC(
+        parseInt(rm[1], 10),
+        parseInt(rm[2], 10) - 1,
+        parseInt(rm[3], 10),
+        parseInt(rm[4], 10),
+        parseInt(rm[5], 10),
+        0
+      );
+      var diff = targetAsUtcMs - rUtcMs;
+      guess += diff;
+      if (diff === 0) {
+        testCandidate(guess);
+        break;
+      }
+    }
+
+    options.sort(function (a, b) {
+      return a.utcMs - b.utcMs;
+    });
+
+    if (options.length === 0) {
+      return { status: 'NONEXISTENT', wallTime: trimmed, timezone: tz, utcIso: '', options: [] };
+    }
+    if (options.length === 1) {
+      return { status: 'UNIQUE', wallTime: trimmed, timezone: tz, utcIso: options[0].utcIso, options: options };
+    }
+    return { status: 'AMBIGUOUS', wallTime: trimmed, timezone: tz, utcIso: '', options: options };
+  }
+
+  /**
+   * Converts a 'YYYY-MM-DDTHH:mm' wall-clock string in `timezone` into a UTC ISO string.
+   */
+  function timezoneWallTimeToUtcIso(wallStr, timezone, choiceIndex) {
+    var resolved = resolveTimezoneWallTime(wallStr, timezone);
+    if (resolved.status === 'UNIQUE') {
+      return resolved.utcIso;
+    }
+    if (resolved.status === 'AMBIGUOUS') {
+      if (choiceIndex === null) {
+        return '';
+      }
+      if (typeof choiceIndex === 'number' && resolved.options[choiceIndex]) {
+        return resolved.options[choiceIndex].utcIso;
+      }
+      return resolved.options[0].utcIso;
+    }
+    return '';
+  }
+
+  function formatCountdown(targetIso, nowMs, t) {
+    var targetMs = Date.parse(targetIso || '');
+    if (isNaN(targetMs)) return '—';
+    var diff = targetMs - nowMs;
+    if (diff <= 0) {
+      return t.countdownPassed;
+    }
+    var mins = Math.floor(diff / 60000);
+    var hours = Math.floor(mins / 60);
+    var days = Math.floor(hours / 24);
+    var years = Math.floor(days / 365);
+    var remDays = days % 365;
+    var months = Math.floor(remDays / 30);
+    var leftDays = remDays % 30;
+    var remHours = hours % 24;
+    var remMins = mins % 60;
+
+    var segments = [];
+    if (years > 0) segments.push(years + 'y');
+    if (months > 0) segments.push(months + 'mo');
+    if (leftDays > 0 && years === 0) segments.push(leftDays + 'd');
+    if (days === 0 && remHours > 0) segments.push(remHours + 'h');
+    if (days === 0 && remHours < 6) segments.push(remMins + 'm');
+    if (!segments.length) segments.push('<1m');
+    return segments.join(' ');
+  }
+
+  function downloadTextFile(filename, text, mimeType) {
+    var blob = new Blob([text], { type: mimeType || 'application/json;charset=utf-8' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(function () {
+      URL.revokeObjectURL(url);
+    }, 1000);
+  }
+
+  function showToast(message, isError) {
+    var region = document.getElementById('toast-region');
+    if (!region) return;
+    var toast = el('div', {
+      className: 'toast' + (isError ? ' error' : ''),
+      role: 'status',
+      text: message
+    });
+    region.appendChild(toast);
+    setTimeout(function () {
+      if (toast.parentNode) {
+        toast.parentNode.removeChild(toast);
+      }
+    }, 4500);
+  }
+
+  return {
+    el: el,
+    createWaxSealSvg: createWaxSealSvg,
+    formatTimestamp: formatTimestamp,
+    toTimezoneLocalInputValue: toTimezoneLocalInputValue,
+    resolveTimezoneWallTime: resolveTimezoneWallTime,
+    timezoneWallTimeToUtcIso: timezoneWallTimeToUtcIso,
+    formatCountdown: formatCountdown,
+    downloadTextFile: downloadTextFile,
+    showToast: showToast
+  };
+})();
+</script>

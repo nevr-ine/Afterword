@@ -1,0 +1,523 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Afterword — Offline Letter Sealer</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg-primary: #0A0A0A;
+      --text-primary: #F5F5F5;
+      --text-secondary: #A0A0A0;
+      --text-muted: #6E6E6E;
+      --border-hairline: #222222;
+      --border-control: #3A3A3A;
+      --err: #E06C75;
+      --font-sans: 'Inter', 'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Arial, sans-serif;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg-primary);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      line-height: 1.7;
+      padding: 0 24px 96px;
+    }
+    .wrap { max-width: 760px; margin: 0 auto; }
+    .topbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 16px;
+      padding: 20px 0;
+      margin-bottom: 72px;
+      border-bottom: 1px solid var(--border-hairline);
+    }
+    .brand {
+      font-size: 0.82rem;
+      font-weight: 600;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+    }
+    .lang-switch {
+      display: inline-flex;
+      gap: 10px;
+    }
+    .lang-btn {
+      background: transparent;
+      border: none;
+      border-bottom: 1px solid transparent;
+      color: var(--text-muted);
+      padding: 2px 0;
+      cursor: pointer;
+      font-size: 0.72rem;
+      letter-spacing: 0.12em;
+    }
+    .lang-btn.active {
+      color: var(--text-primary);
+      border-bottom-color: var(--text-primary);
+      font-weight: 600;
+    }
+    h1 { font-size: clamp(2rem, 4.8vw, 2.8rem); font-weight: 300; letter-spacing: -0.03em; margin: 0 0 20px; line-height: 1.15; }
+    .card, .paper-sheet {
+      margin-bottom: 56px;
+    }
+    .form-group { margin-bottom: 28px; }
+    label {
+      display: block;
+      font-size: 0.72rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.12em;
+      margin-bottom: 10px;
+      color: var(--text-secondary);
+    }
+    .input {
+      width: 100%;
+      padding: 12px 14px;
+      background: var(--bg-primary);
+      color: var(--text-primary);
+      border: 1px solid var(--border-control);
+      border-radius: 0;
+      font-size: 0.95rem;
+    }
+    .paper-input, .paper-textarea {
+      width: 100%;
+      padding: 12px 0;
+      background: transparent;
+      color: var(--text-primary);
+      border: none;
+      border-bottom: 1px solid var(--border-hairline);
+      border-radius: 0;
+      font-family: var(--font-sans);
+      font-size: 1.02rem;
+    }
+    .paper-input:focus, .paper-textarea:focus, .input:focus { border-color: var(--text-primary); outline: none; }
+    .paper-textarea { min-height: 260px; resize: vertical; line-height: 1.85; }
+    .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; }
+    .pass-row { display: flex; gap: 10px; }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 14px 28px;
+      border-radius: 0;
+      border: 1px solid var(--text-primary);
+      font-size: 0.74rem;
+      font-weight: 500;
+      text-transform: uppercase;
+      letter-spacing: 0.12em;
+      cursor: pointer;
+    }
+    .btn-primary { background: var(--text-primary); color: var(--bg-primary); }
+    .btn-primary:hover { background: var(--bg-primary); color: var(--text-primary); }
+    .btn-ghost { background: transparent; color: var(--text-primary); }
+    .btn-ghost:hover { background: var(--text-primary); color: var(--bg-primary); }
+    .btn:disabled { opacity: 0.4; cursor: not-allowed; }
+    button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px solid var(--text-primary); outline-offset: 3px; }
+    .status-box {
+      padding: 10px 0 10px 14px;
+      margin-top: 20px;
+      font-size: 0.9rem;
+    }
+    .status-err { border-left: 2px solid var(--err); color: var(--err); }
+    .status-ok { border-left: 2px solid var(--text-primary); color: var(--text-primary); }
+    .muted { color: var(--text-secondary); font-size: 0.98rem; margin-bottom: 48px; }
+    .hidden { display: none !important; }
+    @media (max-width: 680px) {
+      body { padding: 0 20px 64px; }
+      .topbar { margin-bottom: 48px; }
+      .row-2 { grid-template-columns: 1fr; gap: 20px; }
+    }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <div class="topbar">
+      <div class="brand">
+        <span>Afterword</span>
+      </div>
+      <div class="lang-switch" role="group" aria-label="Language">
+        <button type="button" class="lang-btn active" id="lang-en">EN</button>
+        <button type="button" class="lang-btn" id="lang-vi">VI</button>
+      </div>
+    </div>
+
+    <h1 id="sealer-heading">Offline Letter Sealer</h1>
+    <p class="muted" id="sealer-subtitle">Write and encrypt your letter completely offline without trusting any remote server code. Upload the resulting .json file in Afterword's Compose screen to schedule delivery, or store it safely yourself.</p>
+
+    <section class="paper-sheet">
+      <div class="form-group">
+        <label for="title-input" id="title-label">Letter Title</label>
+        <input id="title-input" type="text" class="paper-input" maxlength="200" placeholder="To myself on another day...">
+      </div>
+      <div class="form-group">
+        <label for="body-input" id="body-label">Your Letter</label>
+        <textarea id="body-input" class="paper-textarea" placeholder="Dear future me..."></textarea>
+        <div id="char-count" style="text-align:right;font-size:0.84rem;color:#6B5E51;margin-top:4px;">0 characters</div>
+      </div>
+      <div class="row-2">
+        <div class="form-group" style="margin-bottom:0;">
+          <label for="mood-input" id="mood-label">Mood (optional)</label>
+          <input id="mood-input" type="text" class="paper-input" maxlength="80">
+        </div>
+        <div class="form-group" style="margin-bottom:0;">
+          <label for="tags-input" id="tags-label">Tags (optional, comma-separated)</label>
+          <input id="tags-input" type="text" class="paper-input" maxlength="160">
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="row-2">
+        <div class="form-group">
+          <label for="pass-input" id="pass-label">Encryption Passphrase (min 8 chars)</label>
+          <div class="pass-row">
+            <input id="pass-input" type="password" class="input" autocomplete="new-password">
+            <button type="button" class="btn btn-ghost" id="toggle-pass-btn">Show</button>
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="pass-confirm" id="pass-confirm-label">Confirm Passphrase</label>
+          <input id="pass-confirm" type="password" class="input" autocomplete="new-password">
+        </div>
+      </div>
+
+      <div style="display:flex;gap:12px;flex-wrap:wrap;justify-content:flex-start;">
+        <button type="button" class="btn btn-ghost" id="clear-btn">Clear Form</button>
+        <button type="button" class="btn btn-primary" id="encrypt-btn">Encrypt &amp; Download (.json)</button>
+      </div>
+
+      <div id="status-box" class="status-box hidden" role="status"></div>
+    </section>
+  </main>
+
+  <script>
+  window.AfterwordCrypto = (function () {
+    'use strict';
+
+    var FORMAT = 'afterword-encrypted-letter';
+    var FORMAT_VERSION = 1;
+    var CIPHER = 'AES-256-GCM';
+    var KDF = 'PBKDF2-HMAC-SHA256';
+    var DEFAULT_ITERATIONS = 600000;
+    var SALT_BYTES = 16;
+    var IV_BYTES = 12;
+    var TAG_BITS = 128;
+    var AAD_STRING = 'afterword-encrypted-letter:v1';
+
+    function getCrypto_() {
+      var c = (typeof globalThis !== 'undefined' && globalThis.crypto) ||
+        (typeof window !== 'undefined' && window.crypto);
+      if (!c || !c.subtle || typeof c.getRandomValues !== 'function') {
+        throw new Error('WEB_CRYPTO_UNAVAILABLE');
+      }
+      return c;
+    }
+
+    function bytesToBase64_(bytes) {
+      var chunkSize = 0x8000;
+      var parts = [];
+      for (var i = 0; i < bytes.length; i += chunkSize) {
+        var slice = bytes.subarray(i, i + chunkSize);
+        parts.push(String.fromCharCode.apply(null, slice));
+      }
+      return btoa(parts.join(''));
+    }
+
+    function generateLetterId() {
+      var c = getCrypto_();
+      var bytes = new Uint8Array(8);
+      c.getRandomValues(bytes);
+      var hex = '';
+      for (var i = 0; i < bytes.length; i++) {
+        hex += ('0' + bytes[i].toString(16)).slice(-2);
+      }
+      return 'ltr_' + hex;
+    }
+
+    async function deriveAesKey_(passphrase, salt, iterations, usages) {
+      var c = getCrypto_();
+      var encoder = new TextEncoder();
+      var baseKey = await c.subtle.importKey(
+        'raw',
+        encoder.encode(passphrase),
+        { name: 'PBKDF2' },
+        false,
+        ['deriveKey']
+      );
+      return c.subtle.deriveKey(
+        {
+          name: 'PBKDF2',
+          salt: salt,
+          iterations: iterations,
+          hash: 'SHA-256'
+        },
+        baseKey,
+        {
+          name: 'AES-GCM',
+          length: 256
+        },
+        false,
+        usages
+      );
+    }
+
+    async function encryptLetter(input) {
+      var c = getCrypto_();
+      var opts = input || {};
+      var passphrase = String(opts.passphrase || '');
+      if (passphrase.length < 8) {
+        throw new Error('PASSPHRASE_TOO_SHORT');
+      }
+
+      var letterId = opts.letterId || generateLetterId();
+      var createdAtUtc = opts.createdAtUtc || new Date().toISOString();
+      var iterations = typeof opts.iterations === 'number' ? opts.iterations : DEFAULT_ITERATIONS;
+
+      var tags = Array.isArray(opts.tags)
+        ? opts.tags
+        : String(opts.tags || '')
+            .split(',')
+            .map(function (t) { return t.trim(); })
+            .filter(Boolean);
+
+      var plaintextPayload = {
+        schema_version: 1,
+        title: String(opts.title || ''),
+        content: String(opts.content || ''),
+        mood: String(opts.mood || ''),
+        tags: tags,
+        notes: String(opts.notes || ''),
+        written_at_utc: createdAtUtc
+      };
+
+      var salt = new Uint8Array(SALT_BYTES);
+      var iv = new Uint8Array(IV_BYTES);
+      c.getRandomValues(salt);
+      c.getRandomValues(iv);
+
+      var encoder = new TextEncoder();
+      var key = await deriveAesKey_(passphrase, salt, iterations, ['encrypt']);
+      var cipherBuf = await c.subtle.encrypt(
+        {
+          name: 'AES-GCM',
+          iv: iv,
+          additionalData: encoder.encode(AAD_STRING),
+          tagLength: TAG_BITS
+        },
+        key,
+        encoder.encode(JSON.stringify(plaintextPayload))
+      );
+
+      var envelope = {
+        format: FORMAT,
+        format_version: FORMAT_VERSION,
+        letter_id: letterId,
+        created_at_utc: createdAtUtc,
+        crypto: {
+          cipher: CIPHER,
+          kdf: KDF,
+          iterations: iterations,
+          salt_b64: bytesToBase64_(salt),
+          iv_b64: bytesToBase64_(iv),
+          tag_length_bits: TAG_BITS,
+          aad: AAD_STRING
+        },
+        ciphertext_b64: bytesToBase64_(new Uint8Array(cipherBuf))
+      };
+
+      if (opts.scheduledAtUtc) {
+        envelope.scheduled_at_utc = String(opts.scheduledAtUtc);
+      }
+
+      return envelope;
+    }
+
+    return {
+      FORMAT: FORMAT,
+      FORMAT_VERSION: FORMAT_VERSION,
+      DEFAULT_ITERATIONS: DEFAULT_ITERATIONS,
+      generateLetterId: generateLetterId,
+      encryptLetter: encryptLetter
+    };
+  })();
+
+  (function () {
+    'use strict';
+
+    var STRINGS = {
+      en: {
+        heading: 'Offline Letter Sealer',
+        subtitle: 'Write and encrypt your letter completely offline without trusting any remote server code. Upload the resulting .json file in Afterword\'s Compose screen to schedule delivery, or store it safely yourself.',
+        titleLabel: 'Letter Title',
+        bodyLabel: 'Your Letter',
+        moodLabel: 'Mood (optional)',
+        tagsLabel: 'Tags (optional, comma-separated)',
+        passLabel: 'Encryption Passphrase (min 8 chars)',
+        passConfirmLabel: 'Confirm Passphrase',
+        show: 'Show',
+        hide: 'Hide',
+        clearBtn: 'Clear Form',
+        encryptBtn: 'Encrypt & Download (.json)',
+        encrypting: 'Deriving key & encrypting...',
+        chars: 'characters',
+        errEmpty: 'Please enter both a title and a letter message.',
+        errShort: 'Passphrase must be at least 8 characters long.',
+        errMismatch: 'Passphrases do not match.',
+        okSealed: 'Encrypted locally and downloaded as '
+      },
+      vi: {
+        heading: 'Công Cụ Niêm Phong Thư Offline',
+        subtitle: 'Viết và mã hóa bức thư hoàn toàn ngoại tuyến mà không cần tin cậy mã JavaScript từ máy chủ từ xa. Bạn có thể tải tệp .json tạo ra lên mục Viết thư của Afterword để đặt lịch gửi.',
+        titleLabel: 'Tiêu đề bức thư',
+        bodyLabel: 'Nội dung bức thư',
+        moodLabel: 'Tâm trạng (tùy chọn)',
+        tagsLabel: 'Thẻ (tùy chọn, cách nhau bằng dấu phẩy)',
+        passLabel: 'Mật khẩu mã hóa (tối thiểu 8 ký tự)',
+        passConfirmLabel: 'Xác nhận mật khẩu',
+        show: 'Hiện',
+        hide: 'Ẩn',
+        clearBtn: 'Xóa biểu mẫu',
+        encryptBtn: 'Mã hóa & Tải tệp (.json)',
+        encrypting: 'Đang tạo khóa & mã hóa...',
+        chars: 'ký tự',
+        errEmpty: 'Vui lòng nhập đầy đủ tiêu đề và nội dung thư.',
+        errShort: 'Mật khẩu phải dài ít nhất 8 ký tự.',
+        errMismatch: 'Mật khẩu xác nhận không khớp.',
+        okSealed: 'Đã mã hóa cục bộ và tải xuống tệp '
+      }
+    };
+
+    var lang = 'en';
+    var elHeading = document.getElementById('sealer-heading');
+    var elSubtitle = document.getElementById('sealer-subtitle');
+    var elTitleLabel = document.getElementById('title-label');
+    var elTitle = document.getElementById('title-input');
+    var elBodyLabel = document.getElementById('body-label');
+    var elBody = document.getElementById('body-input');
+    var elCharCount = document.getElementById('char-count');
+    var elMoodLabel = document.getElementById('mood-label');
+    var elMood = document.getElementById('mood-input');
+    var elTagsLabel = document.getElementById('tags-label');
+    var elTags = document.getElementById('tags-input');
+    var elPassLabel = document.getElementById('pass-label');
+    var elPass = document.getElementById('pass-input');
+    var elPassConfirmLabel = document.getElementById('pass-confirm-label');
+    var elPassConfirm = document.getElementById('pass-confirm');
+    var elTogglePass = document.getElementById('toggle-pass-btn');
+    var elClearBtn = document.getElementById('clear-btn');
+    var elEncryptBtn = document.getElementById('encrypt-btn');
+    var elStatus = document.getElementById('status-box');
+    var elLangEn = document.getElementById('lang-en');
+    var elLangVi = document.getElementById('lang-vi');
+
+    function applyLang() {
+      var s = STRINGS[lang];
+      document.documentElement.lang = lang;
+      elHeading.textContent = s.heading;
+      elSubtitle.textContent = s.subtitle;
+      elTitleLabel.textContent = s.titleLabel;
+      elBodyLabel.textContent = s.bodyLabel;
+      elMoodLabel.textContent = s.moodLabel;
+      elTagsLabel.textContent = s.tagsLabel;
+      elPassLabel.textContent = s.passLabel;
+      elPassConfirmLabel.textContent = s.passConfirmLabel;
+      elTogglePass.textContent = elPass.type === 'text' ? s.hide : s.show;
+      elClearBtn.textContent = s.clearBtn;
+      elEncryptBtn.textContent = s.encryptBtn;
+      elCharCount.textContent = String(elBody.value.length) + ' ' + s.chars;
+      elLangEn.classList.toggle('active', lang === 'en');
+      elLangVi.classList.toggle('active', lang === 'vi');
+    }
+
+    function setStatus(msg, isErr) {
+      elStatus.textContent = msg;
+      elStatus.className = 'status-box ' + (isErr ? 'status-err' : 'status-ok');
+    }
+
+    function clearForm() {
+      elTitle.value = '';
+      elBody.value = '';
+      elMood.value = '';
+      elTags.value = '';
+      elPass.value = '';
+      elPassConfirm.value = '';
+      elCharCount.textContent = '0 ' + STRINGS[lang].chars;
+    }
+
+    elBody.addEventListener('input', function () {
+      elCharCount.textContent = String(elBody.value.length) + ' ' + STRINGS[lang].chars;
+    });
+
+    elTogglePass.addEventListener('click', function () {
+      elPass.type = elPass.type === 'password' ? 'text' : 'password';
+      elPassConfirm.type = elPass.type;
+      elTogglePass.textContent = elPass.type === 'text' ? STRINGS[lang].hide : STRINGS[lang].show;
+    });
+
+    elClearBtn.addEventListener('click', function () {
+      clearForm();
+      elStatus.className = 'status-box hidden';
+    });
+
+    elEncryptBtn.addEventListener('click', async function () {
+      var s = STRINGS[lang];
+      elStatus.className = 'status-box hidden';
+      if (!elTitle.value.trim() || !elBody.value.trim()) {
+        setStatus(s.errEmpty, true);
+        return;
+      }
+      if (elPass.value.length < 8) {
+        setStatus(s.errShort, true);
+        return;
+      }
+      if (elPass.value !== elPassConfirm.value) {
+        setStatus(s.errMismatch, true);
+        return;
+      }
+
+      elEncryptBtn.disabled = true;
+      elEncryptBtn.textContent = s.encrypting;
+      try {
+        var env = await window.AfterwordCrypto.encryptLetter({
+          title: elTitle.value.trim(),
+          content: elBody.value,
+          mood: elMood.value.trim(),
+          tags: elTags.value,
+          passphrase: elPass.value
+        });
+        var filename = 'afterword-letter-' + env.letter_id + '.json';
+        var json = JSON.stringify(env, null, 2);
+        var blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+        var url = URL.createObjectURL(blob);
+        var a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+        clearForm();
+        setStatus(s.okSealed + filename, false);
+      } catch (e) {
+        setStatus(e.message || 'ENCRYPTION_ERROR', true);
+      } finally {
+        elEncryptBtn.disabled = false;
+        elEncryptBtn.textContent = s.encryptBtn;
+      }
+    });
+
+    elLangEn.addEventListener('click', function () { lang = 'en'; applyLang(); });
+    elLangVi.addEventListener('click', function () { lang = 'vi'; applyLang(); });
+
+    applyLang();
+  })();
+  </script>
+</body>
+</html>

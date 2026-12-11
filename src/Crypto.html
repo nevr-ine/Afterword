@@ -1,0 +1,475 @@
+<script>
+/**
+ * Afterword — Client-Side Web Crypto Module
+ *
+ * Supports:
+ * 1) PASSPHRASE mode: AES-256-GCM + PBKDF2-HMAC-SHA256 (600,000 iterations)
+ * 2) UNTIL_DUE mode ("Niêm phong đến ngày hẹn"): AES-256-GCM with per-letter 256-bit random key
+ * 3) Key Recovery Bundle: passphrase-encrypted export/import of UNTIL_DUE seal keys
+ */
+window.AfterwordCrypto = (function () {
+  'use strict';
+
+  var FORMAT = 'afterword-encrypted-letter';
+  var FORMAT_VERSION = 1;
+  var FORMAT_VERSION_V2 = 2;
+  var CIPHER = 'AES-256-GCM';
+  var KDF = 'PBKDF2-HMAC-SHA256';
+  var DEFAULT_ITERATIONS = 600000;
+  var SALT_BYTES = 16;
+  var IV_BYTES = 12;
+  var KEY_BYTES = 32;
+  var TAG_BITS = 128;
+  var AAD_STRING = 'afterword-encrypted-letter:v1';
+  var UNTIL_DUE_AAD = 'afterword-sealed-until-due:v1';
+  var KEY_BUNDLE_FORMAT = 'afterword-key-bundle';
+  var KEY_BUNDLE_AAD = 'afterword-key-bundle:v1';
+
+  function getCrypto_() {
+    var c = (typeof globalThis !== 'undefined' && globalThis.crypto) ||
+      (typeof window !== 'undefined' && window.crypto);
+    if (!c || !c.subtle || typeof c.getRandomValues !== 'function') {
+      throw new Error('WEB_CRYPTO_UNAVAILABLE');
+    }
+    return c;
+  }
+
+  function bytesToBase64_(bytes) {
+    var chunkSize = 0x8000;
+    var parts = [];
+    for (var i = 0; i < bytes.length; i += chunkSize) {
+      var slice = bytes.subarray(i, i + chunkSize);
+      parts.push(String.fromCharCode.apply(null, slice));
+    }
+    return btoa(parts.join(''));
+  }
+
+  function base64ToBytes_(b64) {
+    if (typeof b64 !== 'string' || b64.length === 0 || b64.length % 4 !== 0) {
+      throw new Error('INVALID_BASE64');
+    }
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) {
+      throw new Error('INVALID_BASE64');
+    }
+    var bin = atob(b64);
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  }
+
+  function generateLetterId() {
+    var c = getCrypto_();
+    var bytes = new Uint8Array(8);
+    c.getRandomValues(bytes);
+    var hex = '';
+    for (var i = 0; i < bytes.length; i++) {
+      hex += ('0' + bytes[i].toString(16)).slice(-2);
+    }
+    return 'ltr_' + hex;
+  }
+
+  function buildUntilDueV2Aad(letterId, scheduledAtUtc, mode, recipientEmail) {
+    var lid = String(letterId || '').trim();
+    var schedMs = Date.parse(String(scheduledAtUtc || '').trim());
+    if (!lid || isNaN(schedMs)) {
+      throw new Error('INVALID_AAD_INPUT');
+    }
+    var normSched = new Date(schedMs).toISOString();
+    var normMode = String(mode || '').trim();
+    var normRecipient = String(recipientEmail || '').trim().toLowerCase();
+    if (!normMode || !normRecipient) {
+      throw new Error('INVALID_AAD_INPUT');
+    }
+    return JSON.stringify(['afterword-sealed-until-due:v2', lid, normSched, normMode, normRecipient]);
+  }
+
+  function validateEnvelope(envelope) {
+    if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope)) {
+      throw new Error('INVALID_ENVELOPE');
+    }
+    var isUntilDue = envelope.mode === 'UNTIL_DUE';
+    var validVersion = envelope.format_version === FORMAT_VERSION ||
+      (isUntilDue && envelope.format_version === FORMAT_VERSION_V2);
+    if (envelope.format !== FORMAT || !validVersion) {
+      throw new Error('UNSUPPORTED_FORMAT');
+    }
+    var cr = envelope.crypto;
+    if (!cr || typeof cr !== 'object' || Array.isArray(cr)) {
+      throw new Error('INVALID_CRYPTO_HEADER');
+    }
+    if (cr.cipher !== CIPHER || cr.tag_length_bits !== TAG_BITS) {
+      throw new Error('UNSUPPORTED_ALGORITHM');
+    }
+
+    var iv = base64ToBytes_(cr.iv_b64);
+    var ciphertext = base64ToBytes_(envelope.ciphertext_b64);
+    if (iv.length !== IV_BYTES) {
+      throw new Error('INVALID_IV_LENGTH');
+    }
+    if (ciphertext.length < 17) {
+      throw new Error('INVALID_CIPHERTEXT');
+    }
+
+    if (isUntilDue) {
+      if (cr.kdf !== 'NONE') {
+        throw new Error('INVALID_CRYPTO_PARAMS');
+      }
+      if (envelope.format_version === FORMAT_VERSION_V2) {
+        if (cr.aad_version !== 2) {
+          throw new Error('INVALID_CRYPTO_PARAMS');
+        }
+        var canonicalAad = buildUntilDueV2Aad(
+          envelope.letter_id,
+          envelope.scheduled_at_utc,
+          'UNTIL_DUE',
+          envelope.recipient_email
+        );
+        if (cr.aad !== canonicalAad) {
+          throw new Error('INVALID_CRYPTO_PARAMS');
+        }
+      } else if (cr.aad !== UNTIL_DUE_AAD) {
+        throw new Error('INVALID_CRYPTO_PARAMS');
+      }
+      return { salt: null, iv: iv, ciphertext: ciphertext, mode: 'UNTIL_DUE' };
+    }
+
+    if (cr.kdf !== KDF) {
+      throw new Error('UNSUPPORTED_ALGORITHM');
+    }
+    if (typeof cr.iterations !== 'number' || !Number.isInteger(cr.iterations) || cr.iterations < 100000 || cr.iterations > 5000000) {
+      throw new Error('INVALID_KDF_ITERATIONS');
+    }
+    if (cr.aad !== AAD_STRING) {
+      throw new Error('INVALID_CRYPTO_PARAMS');
+    }
+    var salt = base64ToBytes_(cr.salt_b64);
+    if (salt.length < 16 || salt.length > 64) {
+      throw new Error('INVALID_SALT_LENGTH');
+    }
+    return { salt: salt, iv: iv, ciphertext: ciphertext, mode: 'PASSPHRASE' };
+  }
+
+  async function deriveAesKey_(passphrase, salt, iterations, usages) {
+    var c = getCrypto_();
+    if (typeof passphrase !== 'string' || passphrase.length === 0) {
+      throw new Error('EMPTY_PASSPHRASE');
+    }
+    var encoder = new TextEncoder();
+    var baseKey = await c.subtle.importKey(
+      'raw',
+      encoder.encode(passphrase),
+      { name: 'PBKDF2' },
+      false,
+      ['deriveKey']
+    );
+    return c.subtle.deriveKey(
+      {
+        name: 'PBKDF2',
+        salt: salt,
+        iterations: iterations,
+        hash: 'SHA-256'
+      },
+      baseKey,
+      {
+        name: 'AES-GCM',
+        length: 256
+      },
+      false,
+      usages
+    );
+  }
+
+  function buildPlaintextObject_(opts, createdAtUtc) {
+    var tags = Array.isArray(opts.tags)
+      ? opts.tags
+      : String(opts.tags || '')
+          .split(',')
+          .map(function (t) { return t.trim(); })
+          .filter(Boolean);
+
+    return {
+      schema_version: 1,
+      title: String(opts.title || ''),
+      content: String(opts.content || ''),
+      mood: String(opts.mood || ''),
+      tags: tags,
+      notes: String(opts.notes || ''),
+      written_at_utc: createdAtUtc
+    };
+  }
+
+  async function encryptLetter(input) {
+    var c = getCrypto_();
+    var opts = input || {};
+    var passphrase = String(opts.passphrase || '');
+    if (passphrase.length < 8) {
+      throw new Error('PASSPHRASE_TOO_SHORT');
+    }
+
+    var letterId = opts.letterId || generateLetterId();
+    var createdAtUtc = opts.createdAtUtc || new Date().toISOString();
+    var iterations = typeof opts.iterations === 'number' ? opts.iterations : DEFAULT_ITERATIONS;
+    var plaintextPayload = buildPlaintextObject_(opts, createdAtUtc);
+
+    var salt = new Uint8Array(SALT_BYTES);
+    var iv = new Uint8Array(IV_BYTES);
+    c.getRandomValues(salt);
+    c.getRandomValues(iv);
+
+    var encoder = new TextEncoder();
+    var key = await deriveAesKey_(passphrase, salt, iterations, ['encrypt']);
+    var cipherBuf = await c.subtle.encrypt(
+      {
+        name: 'AES-GCM',
+        iv: iv,
+        additionalData: encoder.encode(AAD_STRING),
+        tagLength: TAG_BITS
+      },
+      key,
+      encoder.encode(JSON.stringify(plaintextPayload))
+    );
+
+    var envelope = {
+      format: FORMAT,
+      format_version: FORMAT_VERSION,
+      mode: 'PASSPHRASE',
+      letter_id: letterId,
+      created_at_utc: createdAtUtc,
+      crypto: {
+        cipher: CIPHER,
+        kdf: KDF,
+        iterations: iterations,
+        salt_b64: bytesToBase64_(salt),
+        iv_b64: bytesToBase64_(iv),
+        tag_length_bits: TAG_BITS,
+        aad: AAD_STRING
+      },
+      ciphertext_b64: bytesToBase64_(new Uint8Array(cipherBuf))
+    };
+
+    if (opts.scheduledAtUtc) {
+      envelope.scheduled_at_utc = String(opts.scheduledAtUtc);
+    }
+
+    return envelope;
+  }
+
+  async function encryptUntilDue(input) {
+    var c = getCrypto_();
+    var opts = input || {};
+    var letterId = opts.letterId || generateLetterId();
+    var createdAtUtc = opts.createdAtUtc || new Date().toISOString();
+    var schedMs = Date.parse(String(opts.scheduledAtUtc || '').trim());
+    if (isNaN(schedMs)) {
+      throw new Error('INVALID_SCHEDULED_AT');
+    }
+    var normScheduledUtc = new Date(schedMs).toISOString();
+    var normRecipient = String(opts.recipientEmail || '').trim().toLowerCase();
+    if (!normRecipient) {
+      throw new Error('INVALID_RECIPIENT');
+    }
+
+    var canonicalAad = buildUntilDueV2Aad(letterId, normScheduledUtc, 'UNTIL_DUE', normRecipient);
+    var plaintextPayload = buildPlaintextObject_(opts, createdAtUtc);
+
+    var rawKey = new Uint8Array(KEY_BYTES);
+    var iv = new Uint8Array(IV_BYTES);
+    c.getRandomValues(rawKey);
+    c.getRandomValues(iv);
+
+    var cryptoKey = await c.subtle.importKey(
+      'raw',
+      rawKey,
+      { name: 'AES-GCM' },
+      false,
+      ['encrypt']
+    );
+
+    var encoder = new TextEncoder();
+    var cipherBuf = await c.subtle.encrypt(
+      {
+        name: 'AES-GCM',
+        iv: iv,
+        additionalData: encoder.encode(canonicalAad),
+        tagLength: TAG_BITS
+      },
+      cryptoKey,
+      encoder.encode(JSON.stringify(plaintextPayload))
+    );
+
+    var envelope = {
+      format: FORMAT,
+      format_version: FORMAT_VERSION_V2,
+      mode: 'UNTIL_DUE',
+      letter_id: letterId,
+      created_at_utc: createdAtUtc,
+      scheduled_at_utc: normScheduledUtc,
+      recipient_email: normRecipient,
+      crypto: {
+        cipher: CIPHER,
+        kdf: 'NONE',
+        iv_b64: bytesToBase64_(iv),
+        tag_length_bits: TAG_BITS,
+        aad_version: 2,
+        aad: canonicalAad
+      },
+      ciphertext_b64: bytesToBase64_(new Uint8Array(cipherBuf))
+    };
+
+    return {
+      envelope: envelope,
+      sealKeyB64: bytesToBase64_(rawKey)
+    };
+  }
+
+  async function decryptLetter(envelope, passphrase) {
+    var c = getCrypto_();
+    var parts = validateEnvelope(envelope);
+    if (parts.mode === 'UNTIL_DUE') {
+      throw new Error('SEALED_UNTIL_DUE_NOT_USER_DECRYPTABLE');
+    }
+    var encoder = new TextEncoder();
+    var decoder = new TextDecoder('utf-8', { fatal: true });
+
+    var key = await deriveAesKey_(passphrase, parts.salt, envelope.crypto.iterations, ['decrypt']);
+    var plainBuf;
+    try {
+      plainBuf = await c.subtle.decrypt(
+        {
+          name: 'AES-GCM',
+          iv: parts.iv,
+          additionalData: encoder.encode(envelope.crypto.aad),
+          tagLength: envelope.crypto.tag_length_bits
+        },
+        key,
+        parts.ciphertext
+      );
+    } catch (e) {
+      throw new Error('DECRYPTION_FAILED');
+    }
+
+    var jsonText = decoder.decode(new Uint8Array(plainBuf));
+    var parsed = JSON.parse(jsonText);
+    if (!parsed || typeof parsed !== 'object') {
+      throw new Error('INVALID_PLAINTEXT_PAYLOAD');
+    }
+    return parsed;
+  }
+
+  async function encryptKeyBundle(keysMap, recoveryPassphrase, iterationsOverride) {
+    var c = getCrypto_();
+    var pass = String(recoveryPassphrase || '');
+    if (pass.length < 8) {
+      throw new Error('PASSPHRASE_TOO_SHORT');
+    }
+    if (!keysMap || typeof keysMap !== 'object' || Array.isArray(keysMap)) {
+      throw new Error('INVALID_KEY_BUNDLE');
+    }
+
+    var iterations = typeof iterationsOverride === 'number' ? iterationsOverride : DEFAULT_ITERATIONS;
+    var salt = new Uint8Array(SALT_BYTES);
+    var iv = new Uint8Array(IV_BYTES);
+    c.getRandomValues(salt);
+    c.getRandomValues(iv);
+
+    var innerPayload = {
+      schema_version: 1,
+      exported_at_utc: new Date().toISOString(),
+      keys: keysMap
+    };
+
+    var encoder = new TextEncoder();
+    var key = await deriveAesKey_(pass, salt, iterations, ['encrypt']);
+    var cipherBuf = await c.subtle.encrypt(
+      {
+        name: 'AES-GCM',
+        iv: iv,
+        additionalData: encoder.encode(KEY_BUNDLE_AAD),
+        tagLength: TAG_BITS
+      },
+      key,
+      encoder.encode(JSON.stringify(innerPayload))
+    );
+
+    return {
+      format: KEY_BUNDLE_FORMAT,
+      bundle_version: 1,
+      key_count: Object.keys(keysMap).length,
+      created_at_utc: innerPayload.exported_at_utc,
+      crypto: {
+        cipher: CIPHER,
+        kdf: KDF,
+        iterations: iterations,
+        salt_b64: bytesToBase64_(salt),
+        iv_b64: bytesToBase64_(iv),
+        tag_length_bits: TAG_BITS,
+        aad: KEY_BUNDLE_AAD
+      },
+      ciphertext_b64: bytesToBase64_(new Uint8Array(cipherBuf))
+    };
+  }
+
+  async function decryptKeyBundle(bundleObj, recoveryPassphrase) {
+    var c = getCrypto_();
+    if (!bundleObj || typeof bundleObj !== 'object' || bundleObj.format !== KEY_BUNDLE_FORMAT || bundleObj.bundle_version !== 1) {
+      throw new Error('INVALID_KEY_BUNDLE');
+    }
+    var cr = bundleObj.crypto;
+    if (!cr || cr.cipher !== CIPHER || cr.kdf !== KDF || cr.aad !== KEY_BUNDLE_AAD || cr.tag_length_bits !== TAG_BITS) {
+      throw new Error('INVALID_KEY_BUNDLE');
+    }
+    if (typeof cr.iterations !== 'number' || !Number.isInteger(cr.iterations) || cr.iterations < 100000 || cr.iterations > 5000000) {
+      throw new Error('INVALID_KEY_BUNDLE');
+    }
+    var salt = base64ToBytes_(cr.salt_b64);
+    var iv = base64ToBytes_(cr.iv_b64);
+    var ct = base64ToBytes_(bundleObj.ciphertext_b64);
+    if (salt.length < 16 || iv.length !== IV_BYTES || ct.length < 17) {
+      throw new Error('INVALID_KEY_BUNDLE');
+    }
+
+    var encoder = new TextEncoder();
+    var decoder = new TextDecoder('utf-8', { fatal: true });
+    var key = await deriveAesKey_(recoveryPassphrase, salt, cr.iterations, ['decrypt']);
+    var plainBuf;
+    try {
+      plainBuf = await c.subtle.decrypt(
+        {
+          name: 'AES-GCM',
+          iv: iv,
+          additionalData: encoder.encode(KEY_BUNDLE_AAD),
+          tagLength: TAG_BITS
+        },
+        key,
+        ct
+      );
+    } catch (e) {
+      throw new Error('DECRYPTION_FAILED');
+    }
+
+    var parsed = JSON.parse(decoder.decode(new Uint8Array(plainBuf)));
+    if (!parsed || typeof parsed !== 'object' || !parsed.keys || typeof parsed.keys !== 'object') {
+      throw new Error('INVALID_KEY_BUNDLE');
+    }
+    return parsed;
+  }
+
+  return {
+    FORMAT: FORMAT,
+    FORMAT_VERSION: FORMAT_VERSION,
+    FORMAT_VERSION_V2: FORMAT_VERSION_V2,
+    KEY_BUNDLE_FORMAT: KEY_BUNDLE_FORMAT,
+    DEFAULT_ITERATIONS: DEFAULT_ITERATIONS,
+    generateLetterId: generateLetterId,
+    buildUntilDueV2Aad: buildUntilDueV2Aad,
+    validateEnvelope: validateEnvelope,
+    encryptLetter: encryptLetter,
+    encryptUntilDue: encryptUntilDue,
+    decryptLetter: decryptLetter,
+    encryptKeyBundle: encryptKeyBundle,
+    decryptKeyBundle: decryptKeyBundle
+  };
+})();
+</script>
