@@ -117,19 +117,46 @@ var Scheduler_ = (function () {
     }
   }
 
+  function buildAlertIncidentKey_(letter, errorCode) {
+    var conflictUpdatedAt = '';
+    if (letter && letter.restore_conflict_json) {
+      try {
+        var parsedConflict = JSON.parse(String(letter.restore_conflict_json));
+        if (parsedConflict && parsedConflict.updated_at_utc) {
+          conflictUpdatedAt = String(parsedConflict.updated_at_utc);
+        }
+      } catch (ignoredConflict) {
+        // Ignore unparseable conflict JSON
+      }
+    }
+    return [
+      String((letter && letter.status) || ''),
+      String(errorCode || ''),
+      String((letter && letter.attempt_count) || 0),
+      String((letter && letter.in_flight_attempt_id) || ''),
+      conflictUpdatedAt
+    ].join('|');
+  }
+
   function sendAlertOnce_(letter, errorCode, settings) {
-    var alerted = Config_.getJsonListProp_(Config_.PROP_KEYS.FAILURE_ALERTED_IDS);
-    if (alerted.indexOf(letter.id) !== -1) {
-      return;
+    if (!letter || !letter.id) {
+      return false;
+    }
+    var incidentKey = buildAlertIncidentKey_(letter, errorCode);
+    if (String(letter.last_alerted_incident || '') === incidentKey) {
+      return false;
     }
     if (Mailer_.getRemainingQuota_() < 1) {
-      return;
+      return false;
     }
     try {
       Mailer_.sendFailureAlertEmail_(letter, errorCode, settings);
-      Config_.addToJsonListProp_(Config_.PROP_KEYS.FAILURE_ALERTED_IDS, letter.id);
+      Database_.updateLetter_(letter.id, { last_alerted_incident: incidentKey });
+      letter.last_alerted_incident = incidentKey;
+      return true;
     } catch (e) {
       // Do not fail scheduler loop if alert email cannot be sent
+      return false;
     }
   }
 
@@ -217,33 +244,50 @@ var Scheduler_ = (function () {
 
           if (
             letter.status !== Config_.STATUSES.SENT &&
-            letter.status !== Config_.STATUSES.CANCELLED &&
-            letter.status !== Config_.STATUSES.DELIVERY_UNCERTAIN
+            letter.status !== Config_.STATUSES.CANCELLED
           ) {
-            var uncPatch = {
-              status: Config_.STATUSES.DELIVERY_UNCERTAIN,
-              next_retry_at_utc: '',
-              sent_parts_count: Math.max(letter.sent_parts_count || 0, mSentBefore),
-              total_parts_count: Math.max(letter.total_parts_count || 0, mTotal),
-              in_flight_part: mPart,
-              part_delivery_state: 'UNCERTAIN',
-              in_flight_attempt_id: mAttemptId || letter.in_flight_attempt_id || Validation_.generateId_('att_'),
-              review_required: true,
-              review_reason: mReason,
-              last_error_code: mReason,
-              updated_at_utc: nowIso
-            };
-            if (mPlanJson && !letter.delivery_plan_json) {
-              uncPatch.delivery_plan_json = mPlanJson;
+            if (letter.status !== Config_.STATUSES.DELIVERY_UNCERTAIN) {
+              var uncPatch = {
+                status: Config_.STATUSES.DELIVERY_UNCERTAIN,
+                next_retry_at_utc: '',
+                sent_parts_count: Math.max(letter.sent_parts_count || 0, mSentBefore),
+                total_parts_count: Math.max(letter.total_parts_count || 0, mTotal),
+                in_flight_part: mPart,
+                part_delivery_state: 'UNCERTAIN',
+                in_flight_attempt_id: mAttemptId || letter.in_flight_attempt_id || Validation_.generateId_('att_'),
+                review_required: true,
+                review_reason: mReason,
+                last_error_code: mReason,
+                updated_at_utc: nowIso
+              };
+              if (mPlanJson && !letter.delivery_plan_json) {
+                uncPatch.delivery_plan_json = mPlanJson;
+              }
+              Database_.updateLetter_(id, uncPatch);
+              safeAppendLog_({
+                letter_id: id,
+                event_type: 'AMBIGUOUS_DELIVERY',
+                timestamp_utc: nowIso,
+                attempt_number: mPart || (letter.attempt_count || 0),
+                sanitized_error_code: mReason
+              }, null);
+            } else if (
+              (letter.sent_parts_count || 0) < mPart &&
+              (letter.part_delivery_state === 'IN_FLIGHT' || letter.part_delivery_state !== 'UNCERTAIN' || !letter.in_flight_part)
+            ) {
+              var repairUncPatch = {
+                sent_parts_count: Math.max(letter.sent_parts_count || 0, mSentBefore),
+                total_parts_count: Math.max(letter.total_parts_count || 0, mTotal),
+                in_flight_part: mPart,
+                part_delivery_state: 'UNCERTAIN',
+                in_flight_attempt_id: letter.in_flight_attempt_id || mAttemptId || Validation_.generateId_('att_'),
+                updated_at_utc: nowIso
+              };
+              if (mPlanJson && !letter.delivery_plan_json) {
+                repairUncPatch.delivery_plan_json = mPlanJson;
+              }
+              Database_.updateLetter_(id, repairUncPatch);
             }
-            Database_.updateLetter_(id, uncPatch);
-            safeAppendLog_({
-              letter_id: id,
-              event_type: 'AMBIGUOUS_DELIVERY',
-              timestamp_utc: nowIso,
-              attempt_number: mPart || (letter.attempt_count || 0),
-              sanitized_error_code: mReason
-            }, null);
           }
           Config_.removeUncertainMarker_(id);
           reconciled++;
@@ -442,6 +486,8 @@ var Scheduler_ = (function () {
 
       var settings = Config_.getSettings_();
       var letters = Database_.listLetters_();
+      var deferredAlerts = [];
+      var justMailUncertainIds = {};
 
       // 1. Detect stale SENDING leases from previous crashed/timed-out runs
       var staleCutoffMs = Config_.SENDING_STALE_MINUTES * 60 * 1000;
@@ -474,7 +520,7 @@ var Scheduler_ = (function () {
                 attempt_number: l.attempt_count || 0,
                 sanitized_error_code: 'STALE_SENDING_LEASE'
               }, summary);
-              sendAlertOnce_(staleUpdated, 'STALE_SENDING_LEASE', settings);
+              deferredAlerts.push({ letterId: staleUpdated.id, errorCode: 'STALE_SENDING_LEASE' });
               summary.staleDetected++;
               summary.uncertain++;
               letters[s] = staleUpdated;
@@ -499,25 +545,6 @@ var Scheduler_ = (function () {
               summary.staleDetected++;
               letters[s] = prepRecovered;
             }
-          }
-        }
-      }
-
-      // 1b. Bounded owner alert for unresolved operational DELIVERY_UNCERTAIN letters (max 1 alert per incident)
-      var UNCERTAIN_ALERT_CODES = {
-        PART_SEND_TIMEOUT: true,
-        MAIL_SEND_UNCERTAIN: true,
-        POST_SEND_DB_UPDATE_FAILED: true,
-        STALE_SENDING_LEASE: true,
-        LEGACY_MULTIPART_PLAN_MISSING: true,
-        RESTORE_STATUS_CONFLICT: true
-      };
-      for (var u = 0; u < letters.length; u++) {
-        var uItem = letters[u];
-        if (uItem.status === Config_.STATUSES.DELIVERY_UNCERTAIN) {
-          var uReason = String(uItem.review_reason || uItem.last_error_code || '');
-          if (UNCERTAIN_ALERT_CODES[uReason]) {
-            sendAlertOnce_(uItem, uReason, settings);
           }
         }
       }
@@ -661,7 +688,7 @@ var Scheduler_ = (function () {
               attempt_number: nextAttempt,
               sanitized_error_code: readCode
             }, summary);
-            sendAlertOnce_(failedRead, readCode, settings);
+            deferredAlerts.push({ letterId: failedRead.id, errorCode: readCode });
             summary.failed++;
           }
           continue;
@@ -800,7 +827,7 @@ var Scheduler_ = (function () {
               attempt_number: nextAttempt,
               sanitized_error_code: decCode
             }, summary);
-            sendAlertOnce_(failedDec, decCode, settings);
+            deferredAlerts.push({ letterId: failedDec.id, errorCode: decCode });
             summary.failed++;
             continue;
           }
@@ -812,6 +839,9 @@ var Scheduler_ = (function () {
           var partsTot = typeof totalPartsCount === 'number' ? totalPartsCount : (current.total_parts_count || 1);
           var uPart = typeof uncertainPartNo === 'number' ? uncertainPartNo : (partsOk + 1);
           var rCode = reasonCode || 'POST_SEND_DB_UPDATE_FAILED';
+          if (rCode === 'PART_SEND_TIMEOUT' || rCode === 'MAIL_SEND_UNCERTAIN') {
+            justMailUncertainIds[current.id] = true;
+          }
           var aToken = attemptToken || Validation_.generateId_('att_');
 
           Config_.addUncertainMarker_({
@@ -962,7 +992,7 @@ var Scheduler_ = (function () {
               attempt_number: nextAttempt,
               sanitized_error_code: sendCode
             }, summary);
-            sendAlertOnce_(failedRecord, sendCode, settings);
+            deferredAlerts.push({ letterId: failedRecord.id, errorCode: sendCode });
             summary.failed++;
           }
         };
@@ -1005,7 +1035,7 @@ var Scheduler_ = (function () {
               attempt_number: current.attempt_count || 0,
               sanitized_error_code: planCode
             }, summary);
-            sendAlertOnce_(planHeld, planCode, settings);
+            deferredAlerts.push({ letterId: planHeld.id, errorCode: planCode });
             summary.uncertain++;
             continue;
           }
@@ -1052,7 +1082,7 @@ var Scheduler_ = (function () {
               attempt_number: current.attempt_count || 0,
               sanitized_error_code: 'INCOMPLETE_DELIVERY_EVIDENCE'
             }, summary);
-            sendAlertOnce_(badCounterHeld, 'INCOMPLETE_DELIVERY_EVIDENCE', settings);
+            deferredAlerts.push({ letterId: badCounterHeld.id, errorCode: 'INCOMPLETE_DELIVERY_EVIDENCE' });
             summary.uncertain++;
             continue;
           }
@@ -1159,6 +1189,7 @@ var Scheduler_ = (function () {
               review_required: false,
               review_reason: '',
               last_error_code: '',
+              last_alerted_incident: '',
               updated_at_utc: sentAtIsoMulti
             });
             markedSentMulti = true;
@@ -1226,6 +1257,7 @@ var Scheduler_ = (function () {
               review_required: false,
               review_reason: '',
               last_error_code: '',
+              last_alerted_incident: '',
               updated_at_utc: sentAtIso
             });
             markedSent = true;
@@ -1241,6 +1273,46 @@ var Scheduler_ = (function () {
               attempt_number: nextAttempt,
               sanitized_error_code: ''
             }, summary);
+          }
+        }
+      }
+
+      // 4. Send deferred failure & unresolved DELIVERY_UNCERTAIN alerts AFTER due letters
+      // so alerts never starve due letters when daily quota is low.
+      for (var al = 0; al < deferredAlerts.length; al++) {
+        if (Mailer_.getRemainingQuota_() < 1) {
+          break;
+        }
+        var alInfo = deferredAlerts[al];
+        var alLetter = Database_.getLetterById_(alInfo.letterId);
+        if (alLetter) {
+          sendAlertOnce_(alLetter, alInfo.errorCode, settings);
+        }
+      }
+
+      var UNCERTAIN_ALERT_CODES = {
+        PART_SEND_TIMEOUT: true,
+        MAIL_SEND_UNCERTAIN: true,
+        POST_SEND_DB_UPDATE_FAILED: true,
+        STALE_SENDING_LEASE: true,
+        LEGACY_MULTIPART_PLAN_MISSING: true,
+        RESTORE_STATUS_CONFLICT: true
+      };
+      if (Mailer_.getRemainingQuota_() >= 1) {
+        var latestLettersForAlerts = Database_.listLetters_();
+        for (var u = 0; u < latestLettersForAlerts.length; u++) {
+          if (Mailer_.getRemainingQuota_() < 1) {
+            break;
+          }
+          var uItem = latestLettersForAlerts[u];
+          if (justMailUncertainIds[uItem.id]) {
+            continue;
+          }
+          if (uItem.status === Config_.STATUSES.DELIVERY_UNCERTAIN) {
+            var uReason = String(uItem.review_reason || uItem.last_error_code || '');
+            if (UNCERTAIN_ALERT_CODES[uReason]) {
+              sendAlertOnce_(uItem, uReason, settings);
+            }
           }
         }
       }

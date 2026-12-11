@@ -77,7 +77,8 @@ var Config_ = (function () {
     'part_delivery_state',
     'in_flight_attempt_id',
     'delivery_plan_json',
-    'restore_conflict_json'
+    'restore_conflict_json',
+    'last_alerted_incident'
   ];
 
   var DELIVERY_LOGS_COLUMNS = [

@@ -1764,3 +1764,367 @@ test('Vault drops a stale resume button after the terminal snapshot and opens on
   }
 });
 
+test('Bug 1 regression: Empty-Vault restore preserves CANCELLED & 2/2 SENT history across Drive find/write errors and blocks old SEALED resurrection', async () => {
+  for (const driveFailureMode of ['FIND_ERROR', 'WRITE_ERROR']) {
+    for (const holdPending of [true, false]) {
+      const srcRt = createGasTestRuntime();
+      const s = srcRt.sandbox;
+      s.apiGetBootstrap();
+      s.Config_.UNTIL_DUE_EMAIL_LIMIT_BYTES = 5000;
+      const srcUi = await createUiSession(srcRt);
+      const srcCrypto = srcUi.sandbox.AfterwordCrypto;
+      const dueUtc = new Date(srcRt.state.nowMs + 600000).toISOString();
+      const createdUtc = new Date(srcRt.state.nowMs).toISOString();
+
+      const encCancel = await srcCrypto.encryptUntilDue({
+        title: 'Bug 1 Cancelled',
+        content: 'Thư đã hủy trước khi backup.',
+        createdAtUtc: createdUtc,
+        scheduledAtUtc: dueUtc,
+        recipientEmail: 'owner@gmail.com'
+      });
+      const cRow = s.apiSealLetter({
+        seal_mode: 'UNTIL_DUE',
+        scheduled_at_utc: dueUtc,
+        confirmed_recipient_email: 'owner@gmail.com',
+        encrypted_payload: encCancel.envelope,
+        seal_key_b64: encCancel.sealKeyB64
+      }).letter;
+
+      const longBody = 'Nội dung hai phần giữ lịch sử khi Drive lỗi.\n'.repeat(110);
+      const encSent = await srcCrypto.encryptUntilDue({
+        title: 'Bug 1 Sent 2/2',
+        content: longBody,
+        createdAtUtc: createdUtc,
+        scheduledAtUtc: dueUtc,
+        recipientEmail: 'owner@gmail.com'
+      });
+      const sRow = s.apiSealLetter({
+        seal_mode: 'UNTIL_DUE',
+        scheduled_at_utc: dueUtc,
+        confirmed_recipient_email: 'owner@gmail.com',
+        encrypted_payload: encSent.envelope,
+        seal_key_b64: encSent.sealKeyB64
+      }).letter;
+
+      // Export old SEALED backup before cancelling/sending
+      const oldBackup = s.apiExportBackup().backup;
+      const keyBundle = s.apiExportSealKeys([cRow.id, sRow.id]).keys;
+
+      // Cancel cRow and deliver sRow (2/2)
+      s.apiCancelLetter(cRow.id, { expected_state_token: cRow.state_token });
+      srcRt.state.nowMs = Date.parse(dueUtc) + 1000;
+      srcRt.state.remainingQuota = 10;
+      assert.equal(s.runScheduledDelivery().sent, 1);
+      const finalBackup = s.apiExportBackup().backup;
+
+      // Verify source email counts: 0 for cancelled, 1+1 for sent
+      const srcSubjects = srcRt.state.sentEmails.filter((m) => m.subject.startsWith('A letter')).map((m) => m.subject);
+      assert.equal(srcSubjects.filter((x) => x.includes('Part 1/2')).length, 1);
+      assert.equal(srcSubjects.filter((x) => x.includes('Part 2/2')).length, 1);
+
+      // Empty destination Vault with Drive failure on finalBackup import via real UI
+      const dstRt = createGasTestRuntime({ nowMs: srcRt.state.nowMs });
+      const d = dstRt.sandbox;
+      d.apiGetBootstrap();
+      d.Config_.UNTIL_DUE_EMAIL_LIMIT_BYTES = 5000;
+
+      const origSave = d.Storage_.saveEncryptedPayload_;
+      const origFind = d.Storage_.findFilesByLetterId_;
+      if (driveFailureMode === 'FIND_ERROR') {
+        d.Storage_.findFilesByLetterId_ = function () {
+          throw new Error('Drive find transient failure');
+        };
+      } else {
+        d.Storage_.saveEncryptedPayload_ = function () {
+          throw new Error('Drive write transient failure');
+        };
+      }
+
+      const ui = await createUiSession(dstRt);
+      ui.findButton('Settings & Health', true).click();
+      await flushMicrotasks();
+      ui.byId('backup-import-file').setFiles([{ name: 'final.json', content: JSON.stringify(finalBackup) }]);
+      await flushMicrotasks();
+      ui.findButton('Validate & Restore Backup').click();
+      await flushMicrotasks();
+
+      const summaryText = ui.byId('backup-restore-summary').textContent;
+      assert.ok(summaryText.includes('history preserved'));
+      assert.ok(summaryText.includes(cRow.id));
+      assert.ok(summaryText.includes(sRow.id));
+
+      // Missing Drive payload -> Read Again locked for both
+      assert.throws(() => d.apiReadSentLetter(cRow.id));
+      assert.throws(() => d.apiReadSentLetter(sRow.id));
+
+      // Recover Drive, import old SEALED backup & keys, run scheduler
+      d.Storage_.findFilesByLetterId_ = origFind;
+      d.Storage_.saveEncryptedPayload_ = origSave;
+
+      // Capture stale Vault tab before importing old backup
+      const staleVault = await createUiSession(dstRt);
+      staleVault.findButton('Vault', true).click();
+      await flushMicrotasks();
+
+      const oldRes = d.apiImportBackup(oldBackup, { holdAllPendingForReview: holdPending });
+      assert.ok(oldRes.ok);
+      d.apiImportSealKeys(keyBundle, { holdAllPendingForReview: holdPending });
+      d.runScheduledDelivery();
+
+      // Stale tab actions on preserved SENT/CANCELLED must be rejected
+      const staleRow = d.apiListLetters().letters.find((x) => x.id === cRow.id);
+      assert.throws(() => d.apiResolveUncertainLetter(cRow.id, 'RETRY_SEND', { expected_state_token: staleRow.state_token }));
+
+      // Zero extra emails at destination!
+      assert.equal(dstRt.state.sentEmails.filter((m) => m.subject.startsWith('A letter')).length, 0);
+      assert.equal(d.apiListLetters().letters.find((x) => x.id === cRow.id).status, 'CANCELLED');
+      assert.equal(d.apiListLetters().letters.find((x) => x.id === sRow.id).status, 'SENT');
+
+      // Re-import final backup via UI -> SENT letter readable in Vault, CANCELLED still locked
+      ui.findButton('Settings & Health', true).click();
+      await flushMicrotasks();
+      ui.byId('backup-import-file').setFiles([{ name: 'final-retry.json', content: JSON.stringify(finalBackup) }]);
+      await flushMicrotasks();
+      ui.findButton('Validate & Restore Backup').click();
+      await flushMicrotasks();
+
+      ui.findButton('Vault', true).click();
+      await flushMicrotasks();
+      assert.equal(ui.findButtons('Read Again', true).length, 1);
+      ui.findButton('Read Again', true).click();
+      await flushMicrotasks();
+      assert.ok(ui.getAllText().includes(longBody));
+      assert.throws(() => d.apiReadSentLetter(cRow.id));
+    }
+  }
+});
+
+test('Bug 2 regression: MailApp Part 2/2 received + Sheets SENT & fallback fail + 1/2 backup import before scheduler allows Confirm & Resend Part 2/2 while rejecting stale tabs', async () => {
+  for (const scenario of ['GMAIL_RECEIVED', 'GMAIL_NOT_RECEIVED']) {
+    const rt = createGasTestRuntime();
+    const s = rt.sandbox;
+    s.apiGetBootstrap();
+    s.Config_.UNTIL_DUE_EMAIL_LIMIT_BYTES = 5000;
+    const initUi = await createUiSession(rt);
+    const dueUtc = new Date(rt.state.nowMs + 600000).toISOString();
+    const createdUtc = new Date(rt.state.nowMs).toISOString();
+    const bodyText = 'Phần một và phần hai tiếng Việt đầy đủ.\n'.repeat(110);
+
+    const enc = await initUi.sandbox.AfterwordCrypto.encryptUntilDue({
+      title: 'Bug 2 Part 2/2',
+      content: bodyText,
+      createdAtUtc: createdUtc,
+      scheduledAtUtc: dueUtc,
+      recipientEmail: 'owner@gmail.com'
+    });
+    const letter = s.apiSealLetter({
+      seal_mode: 'UNTIL_DUE',
+      scheduled_at_utc: dueUtc,
+      confirmed_recipient_email: 'owner@gmail.com',
+      encrypted_payload: enc.envelope,
+      seal_key_b64: enc.sealKeyB64
+    }).letter;
+
+    // 1. Send Part 1/2 only (quota = 1), then export 1/2 backup
+    rt.state.nowMs = Date.parse(dueUtc) + 1000;
+    rt.state.remainingQuota = 1;
+    s.runScheduledDelivery();
+    assert.equal(rt.state.sentEmails.filter((m) => m.subject.includes('Part 1/2')).length, 1);
+    const backupHalf = s.apiExportBackup().backup;
+
+    // 2. Part 2/2: MailApp sends (or fails before delivery), then Sheets SENT write AND fallback write both fail
+    rt.state.nowMs += 65 * 60000;
+    rt.state.remainingQuota = 10;
+    const origUpdate = s.Database_.updateLetter_;
+    const origSend = s.MailAppProvider_.send_;
+    let failWrites = false;
+    s.Database_.updateLetter_ = function (id, patch) {
+      if (failWrites) {
+        throw new Error('Sheets write failed');
+      }
+      return origUpdate(id, patch);
+    };
+    s.MailAppProvider_.send_ = function (msg) {
+      if (scenario === 'GMAIL_RECEIVED') {
+        origSend(msg);
+        failWrites = true;
+      } else {
+        failWrites = true;
+        throw new Error('Request timed out before delivery');
+      }
+    };
+    s.runScheduledDelivery();
+    s.MailAppProvider_.send_ = origSend;
+    s.Database_.updateLetter_ = origUpdate;
+
+    // 3. Before next scheduler run, user imports the 1/2 backup
+    s.apiImportBackup(backupHalf, {});
+    // Capture stale tab with old attempt id before scheduler runs
+    const staleUi = await createUiSession(rt);
+    staleUi.findButton('Vault', true).click();
+    await flushMicrotasks();
+    const staleConfirm = staleUi.findButton('I Received Part 2/2', true);
+    const staleResend = staleUi.findButton('Resend Part 2/2', true);
+
+    // 4. Next scheduler run reconciles marker; letter must stay held & Read Again locked
+    s.runScheduledDelivery();
+    const curRow = s.apiListLetters().letters[0];
+    assert.equal(curRow.status, 'DELIVERY_UNCERTAIN');
+    assert.equal(curRow.part_delivery_state, 'UNCERTAIN');
+    assert.equal(curRow.in_flight_part, 2);
+    assert.throws(() => s.apiReadSentLetter(letter.id));
+
+    // Mutate attempt_id to simulate an older attempt snapshot and verify stale rejection
+    const oldAttempt = 'att_stale_old_attempt';
+    assert.throws(() => s.apiResolveUncertainLetter(letter.id, 'CONFIRM_PART_RECEIVED', {
+      expected_part: 2,
+      expected_attempt_id: oldAttempt
+    }), /STALE_PART_STATE/);
+    assert.throws(() => s.apiResolveUncertainLetter(letter.id, 'RESEND_UNCERTAIN_PART', {
+      expected_part: 2,
+      expected_attempt_id: oldAttempt
+    }), /STALE_PART_STATE/);
+
+    const ui = await createUiSession(rt);
+    ui.findButton('Vault', true).click();
+    await flushMicrotasks();
+    assert.equal(ui.findButtons('Read Again', true).length, 0);
+
+    if (scenario === 'GMAIL_RECEIVED') {
+      ui.findButton('I Received Part 2/2', true).click();
+      await flushMicrotasks();
+      assert.equal(ui.findButtons('Read Again', true).length, 1);
+      assert.equal(s.apiReadSentLetter(letter.id).letter.content, bodyText);
+    } else {
+      ui.findButton('Resend Part 2/2', true).click();
+      await flushMicrotasks();
+      assert.equal(s.runScheduledDelivery().sent, 1);
+      ui.findButton('Vault', true).click();
+      await flushMicrotasks();
+      assert.equal(ui.findButtons('Read Again', true).length, 1);
+      assert.equal(s.apiReadSentLetter(letter.id).letter.content, bodyText);
+    }
+
+    // Stale UI buttons clicked now must be rejected without mutating SENT state
+    staleConfirm.click();
+    staleResend.click();
+    await flushMicrotasks();
+    assert.equal(s.apiListLetters().letters[0].status, 'SENT');
+
+    const subjects = rt.state.sentEmails.filter((m) => m.subject.startsWith('A letter')).map((m) => m.subject);
+    assert.equal(subjects.filter((x) => x.includes('Part 1/2')).length, 1);
+    assert.equal(subjects.filter((x) => x.includes('Part 2/2')).length, 1);
+  }
+});
+
+test('Bug 3 regression: Key bundle import UI accurately distinguishes missing SENT key, import before backup, and complete import after backup in VI & EN with 0 emails', async () => {
+  for (const lang of ['VI', 'EN']) {
+    const srcRt = createGasTestRuntime();
+    const s = srcRt.sandbox;
+    s.apiGetBootstrap();
+    const srcUi = await createUiSession(srcRt);
+    const srcCrypto = srcUi.sandbox.AfterwordCrypto;
+    const dueUtc = new Date(srcRt.state.nowMs + 600000).toISOString();
+    const createdUtc = new Date(srcRt.state.nowMs).toISOString();
+
+    const enc1 = await srcCrypto.encryptUntilDue({
+      title: 'Sent Letter 1',
+      content: 'Nội dung thư 1.',
+      createdAtUtc: createdUtc,
+      scheduledAtUtc: dueUtc,
+      recipientEmail: 'owner@gmail.com'
+    });
+    const l1 = s.apiSealLetter({
+      seal_mode: 'UNTIL_DUE',
+      scheduled_at_utc: dueUtc,
+      confirmed_recipient_email: 'owner@gmail.com',
+      encrypted_payload: enc1.envelope,
+      seal_key_b64: enc1.sealKeyB64
+    }).letter;
+
+    const enc2 = await srcCrypto.encryptUntilDue({
+      title: 'Sent Letter 2',
+      content: 'Nội dung thư 2.',
+      createdAtUtc: createdUtc,
+      scheduledAtUtc: dueUtc,
+      recipientEmail: 'owner@gmail.com'
+    });
+    const l2 = s.apiSealLetter({
+      seal_mode: 'UNTIL_DUE',
+      scheduled_at_utc: dueUtc,
+      confirmed_recipient_email: 'owner@gmail.com',
+      encrypted_payload: enc2.envelope,
+      seal_key_b64: enc2.sealKeyB64
+    }).letter;
+
+    srcRt.state.nowMs = Date.parse(dueUtc) + 1000;
+    s.runScheduledDelivery();
+    const fullBackup = s.apiExportBackup().backup;
+    const partialBundle = await srcCrypto.encryptKeyBundle({ [l1.id]: enc1.sealKeyB64 }, 'BundlePass123!');
+    const fullBundle = await srcCrypto.encryptKeyBundle({ [l1.id]: enc1.sealKeyB64, [l2.id]: enc2.sealKeyB64 }, 'BundlePass123!');
+
+    // Destination empty Vault
+    const dstRt = createGasTestRuntime({ nowMs: srcRt.state.nowMs });
+    const d = dstRt.sandbox;
+    d.apiGetBootstrap();
+    const ui = await createUiSession(dstRt);
+    ui.findButton(lang, true).click();
+    await flushMicrotasks();
+
+    // Case 1: Import key bundle BEFORE backup -> instructs to import backup first, 0 emails
+    ui.findButton(lang === 'VI' ? 'Cài đặt & Hệ thống' : 'Settings & Health', true).click();
+    await flushMicrotasks();
+    ui.byId('key-bundle-file').setFiles([{ name: 'full-keys.json', content: JSON.stringify(fullBundle) }]);
+    await flushMicrotasks();
+    ui.byId('key-bundle-import-pass').setInput('BundlePass123!');
+    ui.findButton(lang === 'VI' ? 'Giải mã & Nhập khóa' : 'Decrypt & Import Keys').click();
+    await flushMicrotasks();
+    await waitForCondition(() => Boolean(ui.byId('key-bundle-import-summary')));
+    const beforeBackupText = ui.byId('key-bundle-import-summary').textContent;
+    if (lang === 'VI') {
+      assert.ok(beforeBackupText.includes('nhập tệp sao lưu (.json) trước'));
+    } else {
+      assert.ok(beforeBackupText.includes('Import your backup (.json) first'));
+    }
+    assert.equal(dstRt.state.mailSendCount, 0);
+
+    // Import backup now
+    d.apiImportBackup(fullBackup, {});
+
+    // Case 2: Import partial bundle missing l2 (SENT) -> warns about missing SENT key + Read Again locked for l2
+    ui.byId('key-bundle-file').setFiles([{ name: 'partial-keys.json', content: JSON.stringify(partialBundle) }]);
+    await flushMicrotasks();
+    ui.byId('key-bundle-import-pass').setInput('BundlePass123!');
+    ui.findButton(lang === 'VI' ? 'Giải mã & Nhập khóa' : 'Decrypt & Import Keys').click();
+    await flushMicrotasks();
+    await waitForCondition(() => ui.byId('key-bundle-import-summary') && ui.byId('key-bundle-import-summary').textContent.includes(l2.id));
+    const partialText = ui.byId('key-bundle-import-summary').textContent;
+    if (lang === 'VI') {
+      assert.ok(partialText.includes('thư Đã gửi còn thiếu khóa để Đọc lại'));
+    } else {
+      assert.ok(partialText.includes('SENT letters still missing keys for Vault Read Again'));
+    }
+    assert.ok(partialText.includes(l2.id));
+    assert.equal(d.apiReadSentLetter(l1.id).letter.content, 'Nội dung thư 1.');
+    assert.throws(() => d.apiReadSentLetter(l2.id));
+    assert.equal(dstRt.state.mailSendCount, 0);
+
+    // Case 3: Re-import full bundle after backup -> confirms all keys restored + Read Again unlocked for both, 0 emails
+    ui.byId('key-bundle-file').setFiles([{ name: 'full-keys.json', content: JSON.stringify(fullBundle) }]);
+    await flushMicrotasks();
+    ui.byId('key-bundle-import-pass').setInput('BundlePass123!');
+    ui.findButton(lang === 'VI' ? 'Giải mã & Nhập khóa' : 'Decrypt & Import Keys').click();
+    await flushMicrotasks();
+    await waitForCondition(() => ui.byId('key-bundle-import-summary') && !ui.byId('key-bundle-import-summary').textContent.includes(l2.id));
+    const completeText = ui.byId('key-bundle-import-summary').textContent;
+    if (lang === 'VI') {
+      assert.ok(completeText.includes('Đã khôi phục đầy đủ khóa'));
+    } else {
+      assert.ok(completeText.includes('All seal keys restored'));
+    }
+    assert.equal(d.apiReadSentLetter(l2.id).letter.content, 'Nội dung thư 2.');
+    assert.equal(dstRt.state.mailSendCount, 0);
+  }
+});
+

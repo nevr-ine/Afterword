@@ -4853,3 +4853,122 @@ test('Explicit cancellation of a restore conflict remains CANCELLED on the next 
   assert.deepEqual(deliveredParts(src.rt, dst, next), [1, 2]);
 });
 
+test('Bug 4 regression: >200 conflicted letters never evict earlier alerts, due letters get priority under 100/day quota, and new incidents re-alert', async () => {
+  const { sandbox, state } = createGasTestRuntime();
+  sandbox.apiGetBootstrap();
+
+  const dueUtc = new Date(state.nowMs - 60000).toISOString();
+  const baseCreated = new Date(state.nowMs - 3600000).toISOString();
+
+  // Create 201 conflicted DELIVERY_UNCERTAIN letters
+  const conflictIds = [];
+  for (let i = 0; i < 201; i++) {
+    const id = 'ltr_' + String(i + 1).padStart(16, '0');
+    conflictIds.push(id);
+    const file = sandbox.Storage_.saveEncryptedPayload_(id, JSON.stringify({
+      format: 'afterword-encrypted-letter',
+      format_version: 1,
+      mode: 'PASSPHRASE',
+      letter_id: id,
+      created_at_utc: baseCreated,
+      scheduled_at_utc: dueUtc,
+      crypto: { cipher: 'AES-256-GCM', kdf: 'PBKDF2-HMAC-SHA256', iterations: 600000, salt_b64: 'AAAAAAAAAAAAAAAAAAAAAA==', iv_b64: 'AAAAAAAAAAAAAAAA', tag_length_bits: 128, aad: 'afterword-encrypted-letter:v1' },
+      ciphertext_b64: 'AAAA'
+    }));
+    sandbox.Database_.createLetter_({
+      id,
+      schema_version: 2,
+      created_at_utc: baseCreated,
+      scheduled_at_utc: dueUtc,
+      encrypted_file_id: file.fileId,
+      status: 'DELIVERY_UNCERTAIN',
+      attempt_count: 1,
+      seal_mode: 'PASSPHRASE',
+      recipient_email: 'owner@gmail.com',
+      review_required: true,
+      review_reason: 'RESTORE_STATUS_CONFLICT',
+      last_error_code: 'RESTORE_STATUS_CONFLICT',
+      restore_conflict_json: JSON.stringify({
+        letter_id: id,
+        hold_only: true,
+        updated_at_utc: baseCreated
+      })
+    });
+  }
+
+  // Plus 1 due SEALED letter that must be prioritized over alerts when quota = 100/day
+  const futureDueUtc = new Date(state.nowMs + 600000).toISOString();
+  const dueSealed = await Crypto.encryptUntilDue({
+    title: 'Priority Due Letter',
+    content: 'Must send on Day 1 Run 1',
+    createdAtUtc: baseCreated,
+    scheduledAtUtc: futureDueUtc,
+    recipientEmail: 'owner@gmail.com'
+  });
+  sandbox.apiSealLetter({
+    seal_mode: 'UNTIL_DUE',
+    scheduled_at_utc: futureDueUtc,
+    confirmed_recipient_email: 'owner@gmail.com',
+    encrypted_payload: dueSealed.envelope,
+    seal_key_b64: dueSealed.sealKeyB64
+  });
+  state.nowMs = Date.parse(futureDueUtc) + 1000;
+
+  const countContent = () => state.sentEmails.filter((m) => m.subject.startsWith('A letter from your past')).length;
+  const countAlerts = () => state.sentEmails.filter((m) => m.subject.includes('Action Needed')).length;
+
+  // Day 1: 100 quota -> 1 content email FIRST + 99 alert emails
+  state.remainingQuota = 100;
+  const day1Run1 = sandbox.runScheduledDelivery();
+  assert.equal(day1Run1.sent, 1);
+  assert.equal(countContent(), 1);
+  assert.equal(countAlerts(), 99);
+
+  // Day 1 Run 2 (0 quota left): 0 emails sent
+  const day1Run2 = sandbox.runScheduledDelivery();
+  assert.equal(countContent(), 1);
+  assert.equal(countAlerts(), 99);
+
+  // Day 2: reset quota to 100 -> next 100 alerts (total 199)
+  state.nowMs += 24 * 3600000;
+  state.remainingQuota = 100;
+  sandbox.runScheduledDelivery();
+  assert.equal(countContent(), 1);
+  assert.equal(countAlerts(), 199);
+
+  // Day 3: reset quota to 100 -> final 2 alerts (total 201)
+  state.nowMs += 24 * 3600000;
+  state.remainingQuota = 100;
+  sandbox.runScheduledDelivery();
+  assert.equal(countContent(), 1);
+  assert.equal(countAlerts(), 201);
+
+  // Subsequent run with plenty of quota: 0 duplicate alerts (letter #1 was NOT forgotten!)
+  state.nowMs += 60 * 60000;
+  state.remainingQuota = 100;
+  sandbox.runScheduledDelivery();
+  assert.equal(countContent(), 1);
+  assert.equal(countAlerts(), 201);
+
+  // Resolve letter #1, then trigger a brand-new incident on letter #1 -> must send 1 new alert
+  const firstLetter = sandbox.apiListLetters().letters.find((x) => x.id === conflictIds[0]);
+  sandbox.apiResolveUncertainLetter(conflictIds[0], 'MARK_SENT', { expected_state_token: firstLetter.state_token });
+  sandbox.Database_.updateLetter_(conflictIds[0], {
+    status: 'DELIVERY_UNCERTAIN',
+    review_required: true,
+    review_reason: 'PART_SEND_TIMEOUT',
+    last_error_code: 'PART_SEND_TIMEOUT',
+    attempt_count: 2,
+    in_flight_part: 1,
+    total_parts_count: 1,
+    part_delivery_state: 'UNCERTAIN',
+    in_flight_attempt_id: 'att_new_incident_1'
+  });
+
+  state.nowMs += 60 * 60000;
+  state.remainingQuota = 100;
+  sandbox.runScheduledDelivery();
+  assert.equal(countAlerts(), 202);
+  assert.equal(countContent(), 1);
+});
+

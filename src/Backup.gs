@@ -672,6 +672,15 @@ var Backup_ = (function () {
               if (normPlanJson) {
                 conflictPatch.delivery_plan_json = normPlanJson;
               }
+            } else if (!observedCancelled && !completed && target.part_delivery_state === 'IN_FLIGHT' &&
+                       Number(target.in_flight_part) > 0) {
+              conflictPatch.in_flight_part = Number(target.in_flight_part);
+              conflictPatch.total_parts_count = Math.max(tTotParts, Number(target.in_flight_part));
+              conflictPatch.part_delivery_state = 'UNCERTAIN';
+              conflictPatch.in_flight_attempt_id = String(target.in_flight_attempt_id || '') || Validation_.generateId_('att_');
+              if (!target.delivery_plan_json && normPlanJson) {
+                conflictPatch.delivery_plan_json = normPlanJson;
+              }
             }
             var effective = Object.assign({}, target, conflictPatch);
             if (!completed && !observedCancelled && mSentParts > Number(effective.sent_parts_count)) holdOnly = true;
@@ -832,11 +841,75 @@ var Backup_ = (function () {
         try {
           saved = findOrCreateDrivePayload_(m.id, envObj, validatedEnv.serialized);
         } catch (findCreateErr) {
-          transientReadErrors.push({
-            letter_id: m.id,
-            state: 'TRANSIENT_READ_ERROR',
-            error_code: Validation_.sanitizeErrorCode_(findCreateErr)
-          });
+          var driveErrCode = Validation_.sanitizeErrorCode_(findCreateErr);
+          if (m.status === Config_.STATUSES.CANCELLED || m.status === Config_.STATUSES.SENT ||
+              Number(m.sent_parts_count) > 0 || hasPendingAttempt_(m) || incomingConflict) {
+            var errTerminalRow = m.status === Config_.STATUSES.CANCELLED || m.status === Config_.STATUSES.SENT;
+            var errSent = parseInt(m.sent_parts_count, 10) || 0;
+            var errTot = parseInt(m.total_parts_count, 10) || 0;
+            var errPartState = String(m.part_delivery_state || '');
+            var errAttemptId = String(m.in_flight_attempt_id || '');
+            var errConflict = incomingConflict;
+            if (!errTerminalRow && !errConflict) {
+              var errReviewPart = hasReviewableAttempt_(m);
+              var errResumePrefix = hasConfirmedPrefix_(m) && !m.review_required &&
+                (m.status === Config_.STATUSES.RETRY_PENDING || m.status === Config_.STATUSES.SEALED);
+              errConflict = {
+                letter_id: m.id,
+                hold_only: !errResumePrefix && !errReviewPart,
+                can_resume_remaining: errResumePrefix,
+                next_part_to_send: errResumePrefix ? errSent + 1 : 0,
+                total_parts: errTot
+              };
+              if (errReviewPart) {
+                errPartState = 'UNCERTAIN';
+                errAttemptId = errAttemptId || Validation_.generateId_('att_');
+              }
+            }
+            var errTombRow = Database_.createLetter_({
+              id: m.id,
+              schema_version: Config_.SCHEMA_VERSION,
+              created_at_utc: normCreatedUtc,
+              scheduled_at_utc: normMetaSched,
+              encrypted_file_id: '',
+              status: errTerminalRow ? m.status : Config_.STATUSES.DELIVERY_UNCERTAIN,
+              attempt_count: parseInt(m.attempt_count, 10) || 0,
+              next_retry_at_utc: '',
+              last_attempt_at_utc: normLastAttemptUtc,
+              sent_at_utc: normSentAtUtc,
+              last_error_code: driveErrCode,
+              cancelled_at_utc: normCancelledAtUtc,
+              updated_at_utc: nowIso,
+              seal_mode: sealMode,
+              recipient_email: pinnedRecipient,
+              review_required: errTerminalRow ? Boolean(m.review_required) : true,
+              review_reason: errTerminalRow ? String(m.review_reason || '') : 'RESTORE_STATUS_CONFLICT',
+              sent_parts_count: errSent,
+              total_parts_count: errTot,
+              in_flight_part: Number(m.in_flight_part) || 0,
+              part_delivery_state: errPartState,
+              in_flight_attempt_id: errAttemptId,
+              delivery_plan_json: normPlanJson,
+              restore_conflict_json: errConflict ? JSON.stringify(errConflict) : ''
+            });
+            existingMap[m.id] = errTombRow;
+            if (m.status === Config_.STATUSES.CANCELLED && sealMode === Config_.SEAL_MODES.UNTIL_DUE) {
+              Config_.deleteSealKey_(m.id);
+            }
+            preservedNonSendable++;
+            transientReadErrors.push({
+              letter_id: m.id,
+              state: 'TRANSIENT_WRITE_ERROR',
+              error_code: driveErrCode,
+              history_preserved: true
+            });
+          } else {
+            transientReadErrors.push({
+              letter_id: m.id,
+              state: 'TRANSIENT_READ_ERROR',
+              error_code: driveErrCode
+            });
+          }
           continue;
         }
 

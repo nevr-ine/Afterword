@@ -81,7 +81,8 @@
       keyBundleExportPass: '',
       keyBundleExportPassConfirm: '',
       keyBundleExportStatus: null,
-      keyBundleSummary: ''
+      keyBundleSummary: '',
+      keyBundleSummaryWarn: false
     },
     modal: null
   };
@@ -2067,7 +2068,7 @@
                   return cf.letter_id + ': ' + cf.target_status + ' ' + cf.target_progress + ' vs ' + cf.backup_status + ' ' + cf.backup_progress;
                 }).join('; ') + ')' : ''),
                 readErrs.length + ' retryable read/permission error(s)' + (readErrs.length ? ' (' + readErrs.map(function (re) {
-                  return re.letter_id + ' [' + re.error_code + ']';
+                  return re.letter_id + ' [' + re.error_code + (re.history_preserved ? ', history preserved — retry payload' : '') + ']';
                 }).join(', ') + ')' : ''),
                 res.skippedDuplicates + ' duplicates skipped',
                 missingLen + ' missing/corrupted payloads skipped.'
@@ -2182,6 +2183,7 @@
             }
             state.busy = true;
             state.backupRestore.keyBundleSummary = '';
+            state.backupRestore.keyBundleSummaryWarn = false;
             render();
             try {
               var decryptedBundle = await Crypto.decryptKeyBundle(
@@ -2189,26 +2191,69 @@
                 state.backupRestore.keyBundleImportPass
               );
               var importRes = await runGas('apiImportSealKeys', decryptedBundle.keys, {});
-              var rejectedStr = '';
-              if (importRes.rejectedKeys && importRes.rejectedKeys.length > 0) {
-                rejectedStr = ' Rejected: ' + importRes.rejectedKeys.map(function (rk) {
-                  return rk.letter_id + ' (' + rk.reason + ')';
-                }).join(', ') + '.';
+              var missingPend = importRes.remainingMissingKeyIds || [];
+              var missingSent = importRes.remainingMissingSentKeyIds || [];
+              var rejectedList = importRes.rejectedKeys || [];
+              var unknownIds = importRes.skippedUnknownIds || [];
+              var importedCnt = importRes.importedCount || 0;
+              var skippedCnt = importRes.skippedAlreadyValidCount || 0;
+              var unlockedCnt = importRes.unlockedFutureCount || 0;
+              var heldCnt = importRes.heldForReviewCount || 0;
+
+              var issueClauses = [];
+              if (missingPend.length > 0) {
+                issueClauses.push(tr.keyBundleImportMissingPending.replace('{ids}', missingPend.join(', ')));
               }
-              state.backupRestore.keyBundleSummary =
-                importRes.importedCount + ' keys imported, ' +
-                (importRes.skippedAlreadyValidCount || 0) + ' existing valid skipped, ' +
-                importRes.unlockedFutureCount + ' unlocked, ' +
-                importRes.heldForReviewCount + ' held for review, ' +
-                importRes.remainingMissingKeyIds.length + ' still missing keys.' +
-                rejectedStr;
+              if (missingSent.length > 0) {
+                issueClauses.push(tr.keyBundleImportMissingSent.replace('{ids}', missingSent.join(', ')));
+              }
+              if (rejectedList.length > 0) {
+                var rejStr = rejectedList.map(function (rk) {
+                  return rk.letter_id + ' (' + rk.reason + ')';
+                }).join(', ');
+                issueClauses.push(tr.keyBundleImportRejected.replace('{details}', rejStr));
+              }
+              if (unknownIds.length > 0) {
+                issueClauses.push(tr.keyBundleImportUnknown.replace('{ids}', unknownIds.join(', ')));
+              }
+
+              var onlyUnknownBeforeBackup = (
+                importedCnt === 0 &&
+                skippedCnt === 0 &&
+                unknownIds.length > 0 &&
+                missingPend.length === 0 &&
+                missingSent.length === 0 &&
+                rejectedList.length === 0
+              );
+
+              if (onlyUnknownBeforeBackup) {
+                state.backupRestore.keyBundleSummary = tr.keyBundleImportBeforeBackup
+                  .replace('{count}', String(unknownIds.length))
+                  .replace('{ids}', unknownIds.join(', '));
+                state.backupRestore.keyBundleSummaryWarn = true;
+                UI.showToast(tr.msgKeyBundleImportedBeforeBackup, true);
+              } else if (importRes.allKeysComplete === true && issueClauses.length === 0) {
+                state.backupRestore.keyBundleSummary = tr.keyBundleImportComplete
+                  .replace('{imported}', String(importedCnt))
+                  .replace('{skipped}', String(skippedCnt))
+                  .replace('{unlocked}', String(unlockedCnt))
+                  .replace('{held}', String(heldCnt));
+                state.backupRestore.keyBundleSummaryWarn = false;
+                UI.showToast(tr.msgKeyBundleImportedComplete, false);
+              } else {
+                state.backupRestore.keyBundleSummary = tr.keyBundleImportPartial
+                  .replace('{imported}', String(importedCnt))
+                  .replace('{skipped}', String(skippedCnt))
+                  .replace('{unlocked}', String(unlockedCnt))
+                  .replace('{held}', String(heldCnt))
+                  .replace('{details}', issueClauses.join('; ') || '0 keys imported');
+                state.backupRestore.keyBundleSummaryWarn = true;
+                UI.showToast(tr.msgKeyBundleImportedPartial, true);
+              }
+
               state.backupRestore.keyBundleParsed = null;
               state.backupRestore.keyBundleFilename = '';
               state.backupRestore.keyBundleImportPass = '';
-              UI.showToast(
-                tr.msgKeyBundleImported,
-                importRes.remainingMissingKeyIds.length > 0 || (importRes.rejectedKeys && importRes.rejectedKeys.length > 0)
-              );
               var boot = await runGas('apiGetBootstrap');
               state.letters = boot.letters || [];
               state.health = boot.health || state.health;
@@ -2222,7 +2267,12 @@
           text: tr.btnImportKeyBundle
         }),
         state.backupRestore.keyBundleSummary
-          ? el('div', { className: 'notice-box', style: 'margin-top:16px;', text: state.backupRestore.keyBundleSummary })
+          ? el('div', {
+              id: 'key-bundle-import-summary',
+              className: state.backupRestore.keyBundleSummaryWarn ? 'notice-box notice-warn' : 'notice-box',
+              style: 'margin-top:16px;',
+              text: state.backupRestore.keyBundleSummary
+            })
           : null
       ]),
 

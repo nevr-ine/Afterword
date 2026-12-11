@@ -827,6 +827,7 @@ function apiCancelLetter(letterId, options) {
         review_reason: '',
         cancelled_at_utc: nowIso,
         last_error_code: '',
+        last_alerted_incident: '',
         updated_at_utc: nowIso
       });
 
@@ -899,6 +900,7 @@ function apiRetryLetter(letterId, options) {
         attempt_count: 0,
         next_retry_at_utc: stillFuture ? '' : nowIso,
         last_error_code: '',
+        last_alerted_incident: '',
         updated_at_utc: nowIso
       });
 
@@ -990,6 +992,8 @@ function apiResolveUncertainLetter(letterId, resolution, options) {
           review_required: false,
           review_reason: '',
           last_error_code: '',
+          restore_conflict_json: '',
+          last_alerted_incident: '',
           updated_at_utc: nowIso
         };
         if (conflict && conflict.observed_complete_sent) {
@@ -1046,6 +1050,8 @@ function apiResolveUncertainLetter(letterId, resolution, options) {
             review_required: false,
             review_reason: '',
             last_error_code: '',
+            restore_conflict_json: '',
+            last_alerted_incident: '',
             updated_at_utc: nowIso
           });
           if (letter.seal_mode === Config_.SEAL_MODES.UNTIL_DUE) {
@@ -1061,7 +1067,11 @@ function apiResolveUncertainLetter(letterId, resolution, options) {
             sanitized_error_code: ''
           };
         } else if (conflict && conflict.observed_complete_sent) {
-          updated = Database_.updateLetter_(id, confirmedBackupDelivery_(conflict));
+          var compPatch = Object.assign({}, confirmedBackupDelivery_(conflict), {
+            restore_conflict_json: '',
+            last_alerted_incident: ''
+          });
+          updated = Database_.updateLetter_(id, compPatch);
           Config_.deleteRestoreConflict_(id);
           Config_.removeFromJsonListProp_(Config_.PROP_KEYS.FAILURE_ALERTED_IDS, id);
           logEntry = {
@@ -1084,6 +1094,8 @@ function apiResolveUncertainLetter(letterId, resolution, options) {
             review_required: false,
             review_reason: '',
             last_error_code: '',
+            restore_conflict_json: '',
+            last_alerted_incident: '',
             updated_at_utc: nowIso
           });
           Config_.deleteRestoreConflict_(id);
@@ -1115,6 +1127,7 @@ function apiResolveUncertainLetter(letterId, resolution, options) {
             review_required: false,
             review_reason: '',
             last_error_code: '',
+            last_alerted_incident: '',
             updated_at_utc: nowIso
           });
           Config_.removeFromJsonListProp_(Config_.PROP_KEYS.FAILURE_ALERTED_IDS, id);
@@ -1163,6 +1176,7 @@ function apiResolveUncertainLetter(letterId, resolution, options) {
           review_required: false,
           review_reason: '',
           last_error_code: '',
+          last_alerted_incident: '',
           updated_at_utc: nowIso
         });
         Config_.removeFromJsonListProp_(Config_.PROP_KEYS.FAILURE_ALERTED_IDS, id);
@@ -1210,6 +1224,7 @@ function apiResolveUncertainLetter(letterId, resolution, options) {
             review_required: false,
             review_reason: '',
             last_error_code: hasKeyLegacy ? '' : 'MISSING_SEAL_KEY',
+            last_alerted_incident: '',
             updated_at_utc: nowIso
           });
           Config_.removeFromJsonListProp_(Config_.PROP_KEYS.FAILURE_ALERTED_IDS, id);
@@ -1257,6 +1272,7 @@ function apiResolveUncertainLetter(letterId, resolution, options) {
             review_required: false,
             review_reason: '',
             last_error_code: hasKeySync ? '' : 'MISSING_SEAL_KEY',
+            last_alerted_incident: '',
             updated_at_utc: nowIso
           });
           Config_.removeFromJsonListProp_(Config_.PROP_KEYS.FAILURE_ALERTED_IDS, id);
@@ -1300,6 +1316,8 @@ function apiResolveUncertainLetter(letterId, resolution, options) {
           review_required: false,
           review_reason: '',
           last_error_code: '',
+          restore_conflict_json: '',
+          last_alerted_incident: '',
           updated_at_utc: nowIso
         });
         Config_.deleteRestoreConflict_(id);
@@ -1334,6 +1352,7 @@ function apiResolveUncertainLetter(letterId, resolution, options) {
           review_required: false,
           review_reason: '',
           last_error_code: '',
+          last_alerted_incident: '',
           updated_at_utc: nowIso
         });
         Config_.removeFromJsonListProp_(Config_.PROP_KEYS.FAILURE_ALERTED_IDS, id);
@@ -1751,6 +1770,13 @@ function apiImportSealKeys(keysMap, options) {
 
       return {
         ok: true,
+        allKeysComplete: (
+          remainingMissingKeyIds.length === 0 &&
+          remainingMissingSentKeyIds.length === 0 &&
+          rejectedKeys.length === 0 &&
+          skippedUnknownIds.length === 0 &&
+          (importedCount > 0 || skippedAlreadyValidCount > 0)
+        ),
         logWarning: importLogWarning,
         logErrorCode: importLogErrorCode,
         importedCount: importedCount,
